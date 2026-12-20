@@ -1,5 +1,6 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -19,6 +20,7 @@ use crate::model::{
 };
 use crate::paths::Paths;
 use crate::providers::yandex::auth::TokenSource;
+use crate::providers::yandex::browser_login;
 use crate::providers::yandex_track_id;
 use crate::providers::{LocalProvider, MY_WAVE_STATION, MusicProvider, TokenStore, YandexProvider};
 use crate::queue::Queue;
@@ -28,6 +30,8 @@ const EVENT_BUFFER: usize = 512;
 const VIZ_TICK: Duration = Duration::from_millis(40);
 const STATE_TICKS: u32 = 12;
 const LOCAL_PLAY_LIMIT: usize = 1000;
+const LYRICS_CACHE_LIMIT: usize = 256;
+const BROWSER_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Construction options for the headless engine.
 #[derive(Debug, Clone)]
@@ -52,6 +56,9 @@ impl EngineOptions {
 
 struct State {
     queue: Queue,
+    /// Playback list for views that play without touching the user queue
+    /// (history, search). When `Some`, playback navigation uses this list.
+    transient: Option<Queue>,
     status: PlaybackStatus,
     current: Option<Track>,
     volume: u8,
@@ -61,6 +68,22 @@ struct State {
     audio_backend: Option<String>,
     playback_id: u64,
     radio_generation: u64,
+}
+
+impl State {
+    fn active_list(&self) -> &Queue {
+        self.transient.as_ref().unwrap_or(&self.queue)
+    }
+
+    fn active_list_mut(&mut self) -> &mut Queue {
+        self.transient.as_mut().unwrap_or(&mut self.queue)
+    }
+}
+
+#[derive(Default)]
+struct LoginState {
+    cancel: Option<Arc<AtomicBool>>,
+    error: Option<String>,
 }
 
 struct Inner {
@@ -78,6 +101,9 @@ struct Inner {
     progress: Arc<Progress>,
     load_seq: AtomicU64,
     http_port: AtomicU16,
+    lyrics_cache: Mutex<HashMap<String, Option<String>>>,
+    login: Mutex<LoginState>,
+    login_task: Mutex<Option<JoinHandle<()>>>,
     viz_task: Mutex<Option<JoinHandle<()>>>,
     http_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -136,6 +162,7 @@ impl Engine {
             paths: options.paths,
             state: Mutex::new(State {
                 queue: Queue::new(),
+                transient: None,
                 status: PlaybackStatus::Stopped,
                 current: None,
                 volume,
@@ -158,6 +185,9 @@ impl Engine {
             progress,
             load_seq: AtomicU64::new(0),
             http_port: AtomicU16::new(0),
+            lyrics_cache: Mutex::new(HashMap::new()),
+            login: Mutex::new(LoginState::default()),
+            login_task: Mutex::new(None),
             viz_task: Mutex::new(None),
             http_task: Mutex::new(None),
         });
@@ -305,7 +335,7 @@ impl Engine {
     }
 
     pub async fn queue_play(&self, index: usize) -> Result<()> {
-        self.inner.load_and_play(index).await
+        self.inner.queue_play(index).await
     }
 
     pub async fn queue_remove(&self, index: usize) -> Result<()> {
@@ -323,6 +353,18 @@ impl Engine {
         source: Option<String>,
     ) -> Result<()> {
         self.inner.play_tracks(tracks, start, source).await
+    }
+
+    /// Plays `tracks` song by song without modifying the user queue.
+    pub async fn play_tracks_transient(
+        &self,
+        tracks: Vec<Track>,
+        start: Option<usize>,
+        source: Option<String>,
+    ) -> Result<()> {
+        self.inner
+            .play_tracks_transient(tracks, start, source)
+            .await
     }
 
     pub async fn append_tracks(&self, tracks: Vec<Track>) -> Result<usize> {
@@ -390,18 +432,39 @@ impl Engine {
         self.inner.start_radio(station_id, "radio", 15, true).await
     }
 
+    pub async fn wave_by_track(&self, track_id: &str) -> Result<()> {
+        self.inner.start_wave(track_id, true).await
+    }
+
+    pub async fn load_wave_by_track(&self, track_id: &str) -> Result<()> {
+        self.inner.start_wave(track_id, false).await
+    }
+
     pub async fn stations(&self) -> Result<Vec<Station>> {
         self.inner.yandex.fetch_stations().await
     }
 
     pub async fn artist(&self, artist_id: &str) -> Result<()> {
+        self.play_artist(artist_id, false).await
+    }
+
+    pub async fn artist_transient(&self, artist_id: &str) -> Result<()> {
+        self.play_artist(artist_id, true).await
+    }
+
+    async fn play_artist(&self, artist_id: &str, transient: bool) -> Result<()> {
         let tracks = self.inner.yandex.fetch_artist_tracks(artist_id).await?;
         if tracks.is_empty() {
             return Err(RumpError::NotFound("artist has no popular tracks".into()));
         }
-        self.inner
-            .play_tracks(tracks, Some(0), Some("artist".into()))
-            .await
+        let source = Some("artist".into());
+        if transient {
+            self.inner
+                .play_tracks_transient(tracks, Some(0), source)
+                .await
+        } else {
+            self.inner.play_tracks(tracks, Some(0), source).await
+        }
     }
 
     pub async fn artist_albums(&self, artist_id: &str) -> Result<Vec<AlbumSummary>> {
@@ -413,13 +476,26 @@ impl Engine {
     }
 
     pub async fn album(&self, album_id: &str) -> Result<()> {
+        self.play_album(album_id, false).await
+    }
+
+    pub async fn album_transient(&self, album_id: &str) -> Result<()> {
+        self.play_album(album_id, true).await
+    }
+
+    async fn play_album(&self, album_id: &str, transient: bool) -> Result<()> {
         let tracks = self.inner.yandex.fetch_album_tracks(album_id).await?;
         if tracks.is_empty() {
             return Err(RumpError::NotFound("album has no playable tracks".into()));
         }
-        self.inner
-            .play_tracks(tracks, Some(0), Some("album".into()))
-            .await
+        let source = Some("album".into());
+        if transient {
+            self.inner
+                .play_tracks_transient(tracks, Some(0), source)
+                .await
+        } else {
+            self.inner.play_tracks(tracks, Some(0), source).await
+        }
     }
 
     pub async fn playlist(&self, uid: &str, kind: &str) -> Result<()> {
@@ -436,6 +512,42 @@ impl Engine {
 
     pub async fn user_playlists(&self) -> Result<Vec<PlaylistSummary>> {
         self.inner.yandex.fetch_user_playlists().await
+    }
+
+    pub async fn add_track_to_playlist(&self, uid: &str, kind: &str, track: &Track) -> Result<()> {
+        self.inner
+            .yandex
+            .add_track_to_playlist(uid, kind, track)
+            .await?;
+        self.inner
+            .emit_message(MessageLevel::Info, "Added to playlist");
+        Ok(())
+    }
+
+    pub async fn create_playlist_with_track(
+        &self,
+        title: &str,
+        track: &Track,
+    ) -> Result<PlaylistSummary> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(RumpError::Invalid("playlist title is required".into()));
+        }
+        if yandex_track_id(track).is_none() {
+            return Err(RumpError::Invalid(
+                "only Yandex tracks can be added to playlists".into(),
+            ));
+        }
+        let playlist = self.inner.yandex.create_playlist(title).await?;
+        self.inner
+            .yandex
+            .add_track_to_playlist(&playlist.uid, &playlist.kind, track)
+            .await?;
+        self.inner.emit_message(
+            MessageLevel::Info,
+            format!("Added to \"{}\"", playlist.title),
+        );
+        Ok(playlist)
     }
 
     pub async fn user_artists(&self) -> Result<Vec<ArtistSummary>> {
@@ -482,8 +594,122 @@ impl Engine {
         Ok(removed)
     }
 
+    /// Opens the Yandex sign-in page in a browser window and captures the token
+    /// automatically once the user finishes signing in.
+    pub async fn start_browser_login(&self) -> Result<()> {
+        if self.inner.yandex.is_configured() {
+            return Err(RumpError::Auth(
+                "Yandex Music is already connected; log out first to sign in with another account"
+                    .into(),
+            ));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut login = lock(&self.inner.login);
+            if login.cancel.is_some() {
+                return Err(RumpError::Auth(
+                    "Yandex Music login is already in progress".into(),
+                ));
+            }
+            login.cancel = Some(cancel.clone());
+            login.error = None;
+        }
+        self.inner.emit_state();
+
+        let profile_dir = self.inner.paths.browser_login_profile_dir();
+        let http = self.inner.yandex.http_client();
+        let session = match browser_login::start(&profile_dir, &http).await {
+            Ok(session) => session,
+            Err(err) => {
+                let mut login = lock(&self.inner.login);
+                login.cancel = None;
+                login.error = Some(err.to_string());
+                drop(login);
+                self.inner.emit_state();
+                return Err(err);
+            }
+        };
+
+        if let Some(previous) = lock(&self.inner.login_task).take() {
+            previous.abort();
+        }
+        let engine = self.clone();
+        let handle = tokio::spawn(async move {
+            let mut session = session;
+            let http = engine.inner.yandex.http_client();
+            let result = session
+                .wait_for_token(&http, BROWSER_LOGIN_TIMEOUT, &cancel)
+                .await;
+            drop(session);
+            engine.finish_browser_login(result, &cancel).await;
+        });
+        *lock(&self.inner.login_task) = Some(handle);
+        Ok(())
+    }
+
+    async fn finish_browser_login(&self, result: Result<String>, cancel: &AtomicBool) {
+        let cancelled = cancel.load(Ordering::SeqCst);
+        let (error, notice): (Option<String>, (MessageLevel, String)) = match result {
+            Ok(token) => match self.inner.yandex.token_store().save(&token) {
+                Ok(()) => {
+                    self.inner.yandex.reload().await;
+                    (
+                        None,
+                        (MessageLevel::Info, "Yandex Music connected".to_string()),
+                    )
+                }
+                Err(err) => {
+                    let message = format!("Yandex Music login failed: {err}");
+                    (Some(err.to_string()), (MessageLevel::Error, message))
+                }
+            },
+            Err(_) if cancelled => (
+                None,
+                (
+                    MessageLevel::Info,
+                    "Yandex Music login cancelled".to_string(),
+                ),
+            ),
+            Err(err) => {
+                let message = format!("Yandex Music login failed: {err}");
+                (Some(err.to_string()), (MessageLevel::Error, message))
+            }
+        };
+        {
+            let mut login = lock(&self.inner.login);
+            login.cancel = None;
+            login.error = error;
+        }
+        self.inner.emit_state();
+        self.inner.emit_message(notice.0, notice.1);
+    }
+
+    pub fn cancel_browser_login(&self) -> bool {
+        let login = lock(&self.inner.login);
+        match &login.cancel {
+            Some(cancel) => {
+                cancel.store(true, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Returns whether a browser login is pending and the last login error, if any.
+    pub fn browser_login_status(&self) -> (bool, Option<String>) {
+        let login = lock(&self.inner.login);
+        (login.cancel.is_some(), login.error.clone())
+    }
+
+    pub async fn lyrics_current(&self) -> Result<Option<String>> {
+        self.inner.lyrics_current().await
+    }
+
     pub async fn shutdown(&self) {
         self.inner.send(AudioCommand::Shutdown);
+        if let Some(handle) = lock(&self.inner.login_task).take() {
+            handle.abort();
+        }
         if let Some(handle) = lock(&self.inner.viz_task).take() {
             handle.abort();
         }
@@ -550,6 +776,7 @@ impl Inner {
             error: state.error.clone(),
             audio_backend: state.audio_backend.clone(),
             yandex_configured: self.yandex.is_configured(),
+            yandex_login_pending: lock(&self.login).cancel.is_some(),
             http_port: (port > 0).then_some(port),
             equalizer,
         }
@@ -673,9 +900,9 @@ impl Inner {
                 return;
             }
             match state.repeat {
-                RepeatMode::One => state.queue.current_index(),
-                RepeatMode::All => state.queue.next_index(true),
-                RepeatMode::Off => state.queue.next_index(false),
+                RepeatMode::One => state.active_list().current_index(),
+                RepeatMode::All => state.active_list().next_index(true),
+                RepeatMode::Off => state.active_list().next_index(false),
             }
         };
         match next_index {
@@ -704,6 +931,27 @@ impl Inner {
         }
     }
 
+    async fn lyrics_current(&self) -> Result<Option<String>> {
+        let track = self.lock_state().current.clone();
+        let Some(track) = track else {
+            return Ok(None);
+        };
+        if let Some(cached) = lock(&self.lyrics_cache).get(&track.id).cloned() {
+            return Ok(cached);
+        }
+        let lyrics = match &track.source {
+            TrackSource::Local { .. } => self.local.lyrics(&track).await?,
+            TrackSource::Yandex { .. } => self.yandex.lyrics(&track).await?,
+            TrackSource::Url { .. } => None,
+        };
+        let mut cache = lock(&self.lyrics_cache);
+        if cache.len() >= LYRICS_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(track.id, lyrics.clone());
+        Ok(lyrics)
+    }
+
     async fn resolve_playable_path(&self, track: &Track) -> Result<PathBuf> {
         match &track.source {
             TrackSource::Local { path } => {
@@ -726,14 +974,18 @@ impl Inner {
     async fn load_and_play(&self, index: usize) -> Result<()> {
         let (playback_id, track) = {
             let mut state = self.lock_state();
-            let Some(track) = state.queue.track(index).cloned() else {
-                return Err(RumpError::Invalid(format!(
-                    "queue index {index} out of range (len {})",
-                    state.queue.len()
-                )));
+            let track = {
+                let list = state.active_list();
+                let Some(track) = list.track(index).cloned() else {
+                    return Err(RumpError::Invalid(format!(
+                        "queue index {index} out of range (len {})",
+                        list.len()
+                    )));
+                };
+                track
             };
             state.radio_generation = state.radio_generation.wrapping_add(1);
-            state.queue.set_current(Some(index));
+            state.active_list_mut().set_current(Some(index));
             state.current = Some(track.clone());
             state.status = PlaybackStatus::Loading;
             state.error = None;
@@ -813,10 +1065,10 @@ impl Inner {
                     Action::Resume
                 }
                 PlaybackStatus::Stopped => {
-                    let index = state
-                        .queue
+                    let active = state.active_list();
+                    let index = active
                         .current_index()
-                        .or_else(|| (!state.queue.is_empty()).then_some(0));
+                        .or_else(|| (!active.is_empty()).then_some(0));
                     Action::Load(index)
                 }
             }
@@ -868,11 +1120,25 @@ impl Inner {
         self.emit_state();
     }
 
+    async fn queue_play(&self, index: usize) -> Result<()> {
+        {
+            let mut state = self.lock_state();
+            if index >= state.queue.len() {
+                return Err(RumpError::Invalid(format!(
+                    "queue index {index} out of range (len {})",
+                    state.queue.len()
+                )));
+            }
+            state.transient = None;
+        }
+        self.load_and_play(index).await
+    }
+
     async fn next(&self) -> Result<()> {
         let next_index = {
             let state = self.lock_state();
             let wrap = state.repeat == RepeatMode::All;
-            state.queue.next_index(wrap)
+            state.active_list().next_index(wrap)
         };
         if let Some(index) = next_index {
             self.load_and_play(index).await?;
@@ -884,7 +1150,7 @@ impl Inner {
         let previous_index = {
             let state = self.lock_state();
             let wrap = state.repeat == RepeatMode::All;
-            state.queue.previous_index(wrap)
+            state.active_list().previous_index(wrap)
         };
         if let Some(index) = previous_index {
             self.load_and_play(index).await?;
@@ -959,11 +1225,34 @@ impl Inner {
         start: Option<usize>,
         source: Option<String>,
     ) -> Result<()> {
+        self.play_tracks_mode(tracks, start, source, true).await
+    }
+
+    async fn play_tracks_transient(
+        &self,
+        tracks: Vec<Track>,
+        start: Option<usize>,
+        source: Option<String>,
+    ) -> Result<()> {
+        self.play_tracks_mode(tracks, start, source, false).await
+    }
+
+    async fn play_tracks_mode(
+        &self,
+        tracks: Vec<Track>,
+        start: Option<usize>,
+        source: Option<String>,
+        replace_queue: bool,
+    ) -> Result<()> {
         if tracks.is_empty() {
             return Err(RumpError::Invalid("no tracks to play".into()));
         }
         let start_index = start.unwrap_or(0).min(tracks.len() - 1);
-        self.replace_queue(tracks, start_index, source);
+        if replace_queue {
+            self.replace_queue(tracks, start_index, source);
+        } else {
+            self.replace_transient(tracks, start_index, source);
+        }
         self.emit_queue();
         self.load_and_play(start_index).await
     }
@@ -996,8 +1285,19 @@ impl Inner {
     fn replace_queue(&self, tracks: Vec<Track>, start_index: usize, source: Option<String>) {
         let mut state = self.lock_state();
         state.radio_generation = state.radio_generation.wrapping_add(1);
+        state.transient = None;
         state.queue.set(tracks, Some(start_index));
         state.source = source;
+    }
+
+    fn replace_transient(&self, tracks: Vec<Track>, start_index: usize, source: Option<String>) {
+        let mut state = self.lock_state();
+        state.radio_generation = state.radio_generation.wrapping_add(1);
+        let mut list = Queue::new();
+        list.set(tracks, Some(start_index));
+        state.transient = Some(list);
+        state.source = source;
+        state.queue.set_current(None);
     }
 
     fn append_tracks(&self, tracks: Vec<Track>) -> Result<usize> {
@@ -1044,6 +1344,72 @@ impl Inner {
         } else {
             self.load_tracks(tracks, "liked")
         }
+    }
+
+    async fn start_wave(self: &Arc<Inner>, track_id: &str, autoplay: bool) -> Result<()> {
+        let (session_id, first) = self.yandex.start_wave_session(track_id).await?;
+        if first.is_empty() {
+            return Err(RumpError::Provider("wave returned no tracks".into()));
+        }
+        let mut queue_track = first.first().and_then(yandex_id_of);
+        let mut seen: HashSet<String> = first.iter().map(|track| track.id.clone()).collect();
+        if autoplay {
+            self.play_tracks(first, Some(0), Some("wave".to_string()))
+                .await?;
+        } else {
+            self.load_tracks(first, "wave")?;
+        }
+
+        let generation = self.lock_state().radio_generation;
+        let inner = self.clone();
+        tokio::spawn(async move {
+            for _ in 1..10 {
+                if inner.lock_state().radio_generation != generation {
+                    break;
+                }
+                let Some(first_id) = queue_track.clone() else {
+                    break;
+                };
+                let batch = match inner
+                    .yandex
+                    .fetch_wave_batch(&session_id, Some(&first_id))
+                    .await
+                {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "wave batch fetch failed");
+                        break;
+                    }
+                };
+                if batch.is_empty() {
+                    break;
+                }
+                queue_track = batch.first().and_then(yandex_id_of);
+                let fresh: Vec<Track> = batch
+                    .into_iter()
+                    .filter(|track| seen.insert(track.id.clone()))
+                    .collect();
+                if fresh.is_empty() {
+                    continue;
+                }
+                let added = {
+                    let mut state = inner.lock_state();
+                    if state.radio_generation != generation
+                        || state.source.as_deref() != Some("wave")
+                    {
+                        0
+                    } else {
+                        state.queue.append(fresh)
+                    }
+                };
+                if added == 0 {
+                    break;
+                }
+                inner.emit_queue();
+                inner.emit_state();
+            }
+        });
+        Ok(())
     }
 
     async fn start_radio(
@@ -1151,6 +1517,7 @@ mod tests {
             title: format!("Track {n}"),
             artists: vec![],
             album: None,
+            album_id: None,
             duration_ms: 0,
             cover_url: None,
             source: TrackSource::Local {
@@ -1207,9 +1574,7 @@ mod tests {
         equalizer.preamp_db = 99.0;
         equalizer.bands[0] = 42.0;
         equalizer.bands[1] = -42.0;
-        engine
-            .set_equalizer(equalizer)
-            .expect("set equalizer");
+        engine.set_equalizer(equalizer).expect("set equalizer");
 
         let snapshot = engine.snapshot();
         assert!(snapshot.equalizer.enabled);

@@ -1,10 +1,12 @@
 pub mod auth;
+pub mod browser_login;
 pub mod client;
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use md5::{Digest, Md5};
 use serde_json::{Value, json};
 
@@ -17,12 +19,16 @@ use crate::providers::MusicProvider;
 use crate::providers::yandex::auth::{TokenSource, TokenStore};
 use crate::providers::yandex::client::{YandexClient, build_http_client, value_to_string};
 use crate::providers::yandex_track_id;
-use crate::util::{encode_path_segment, iso8601_utc_now};
+use crate::util::{encode_path_segment, iso8601_utc_now, now_ms};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 /// Secret used by the Yandex Music desktop clients to sign stream URLs.
 const DOWNLOAD_SECRET: &str = "XGRlBW9FXlekgbPRRHuSiA";
+/// Secret used to sign timed LRC lyrics requests (same as yaamp/desktop clients).
+const LYRICS_SECRET: &str = "p93jhgh689SBReK6ghtw62";
+/// Android client UA required by the timed lyrics endpoint.
+const LYRICS_USER_AGENT: &str = "YandexMusicAndroid/24023621";
 const RADIO_FROM: &str = "web-main-rup-radio-main";
 const TRACKS_CHUNK: usize = 100;
 const ARTIST_ALBUMS_LIMIT: usize = 100;
@@ -98,7 +104,7 @@ impl YandexProvider {
     async fn require_client(&self) -> Result<Arc<YandexClient>> {
         self.client().await?.ok_or_else(|| {
             RumpError::Auth(
-                "Yandex Music token is not configured; run `rump auth set <token>` or set RUMP_YM_TOKEN"
+                "Yandex Music token is not configured; run `rump auth login` (or `rump auth set <token>`) or set RUMP_YM_TOKEN"
                     .into(),
             )
         })
@@ -236,17 +242,47 @@ impl YandexProvider {
             path.push_str(&encode_path_segment(last));
         }
         let value = client.get(&path).await?;
-        let tracks = value
-            .get("sequence")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.get("track").and_then(parse_track))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(tracks)
+        Ok(parse_sequence_tracks(&value))
+    }
+
+    /// Starts an interactive rotor session seeded by a track and returns the
+    /// session id together with its first batch of tracks.
+    pub async fn start_wave_session(&self, track_id: &str) -> Result<(String, Vec<Track>)> {
+        let client = self.require_client().await?;
+        let body = json!({
+            "seeds": [format!("track:{track_id}")],
+            "includeTracksInResponse": true,
+            "includeWaveModel": true,
+            "interactive": true,
+        });
+        let value = client.post_json("/rotor/session/new", &body).await?;
+        let session_id = value
+            .get("radioSessionId")
+            .or_else(|| value.get("sessionId"))
+            .and_then(value_to_string)
+            .ok_or_else(|| {
+                RumpError::Provider("wave session response did not include radioSessionId".into())
+            })?;
+        Ok((session_id, parse_sequence_tracks(&value)))
+    }
+
+    /// Fetches the next batch of a seeded wave session.
+    pub async fn fetch_wave_batch(
+        &self,
+        session_id: &str,
+        first_track_id: Option<&str>,
+    ) -> Result<Vec<Track>> {
+        let client = self.require_client().await?;
+        let path = YandexClient::path(
+            "/rotor/session/{radioSessionId}/tracks",
+            &[("radioSessionId", session_id)],
+        );
+        let body = match first_track_id {
+            Some(id) => json!({ "queue": [id] }),
+            None => json!({ "queue": [] }),
+        };
+        let value = client.post_json(&path, &body).await?;
+        Ok(parse_sequence_tracks(&value))
     }
 
     pub async fn fetch_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
@@ -334,6 +370,78 @@ impl YandexProvider {
             });
         }
         Ok(out)
+    }
+
+    pub async fn create_playlist(&self, title: &str) -> Result<PlaylistSummary> {
+        let client = self.require_client().await?;
+        let uid = client.uid().await?.to_string();
+        let path = YandexClient::path("/users/{userId}/playlists/create", &[("userId", &uid)]);
+        let value = client
+            .post_urlencoded(
+                &path,
+                &[
+                    ("title", title.to_string()),
+                    ("visibility", "private".to_string()),
+                ],
+            )
+            .await?;
+        let uid = value.get("uid").and_then(value_to_string).unwrap_or(uid);
+        let kind = value.get("kind").and_then(value_to_string).ok_or_else(|| {
+            RumpError::Provider("Yandex API did not return a playlist kind".into())
+        })?;
+        let title = value
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(title)
+            .to_string();
+        Ok(PlaylistSummary { uid, kind, title })
+    }
+
+    pub async fn add_track_to_playlist(&self, uid: &str, kind: &str, track: &Track) -> Result<()> {
+        let track_id = yandex_track_id(track).ok_or_else(|| {
+            RumpError::Invalid("only Yandex tracks can be added to playlists".into())
+        })?;
+        let client = self.require_client().await?;
+        let album_id = match track.album_id.clone() {
+            Some(album_id) => album_id,
+            None => self
+                .fetch_tracks_with(&client, &[track_id.to_string()])
+                .await?
+                .into_iter()
+                .find_map(|fetched| fetched.album_id)
+                .ok_or_else(|| {
+                    RumpError::Provider(format!("track {track_id} is missing an album id"))
+                })?,
+        };
+        let playlist_path = YandexClient::path(
+            "/users/{userId}/playlists/{kind}",
+            &[("userId", uid), ("kind", kind)],
+        );
+        let playlist = client.get(&playlist_path).await?;
+        let revision = playlist
+            .get("revision")
+            .and_then(value_to_string)
+            .unwrap_or_else(|| "0".to_string());
+        let at = playlist
+            .get("tracks")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let diff = playlist_insert_diff(track_id, &album_id, at);
+        let change_path = YandexClient::path(
+            "/users/{userId}/playlists/{kind}/change",
+            &[("userId", uid), ("kind", kind)],
+        );
+        client
+            .post_urlencoded(
+                &change_path,
+                &[
+                    ("kind", kind.to_string()),
+                    ("revision", revision),
+                    ("diff", diff),
+                ],
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn fetch_user_artists(&self) -> Result<Vec<ArtistSummary>> {
@@ -472,6 +580,34 @@ impl YandexProvider {
         Ok(())
     }
 
+    pub async fn fetch_lyrics(&self, track_id: &str) -> Result<Option<String>> {
+        let client = self.require_client().await?;
+        let timestamp = now_ms() / 1000;
+        match fetch_timed_lyrics(&client, track_id, timestamp).await {
+            Ok(Some(text)) => return Ok(Some(text)),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::debug!(
+                    track_id,
+                    error = %err,
+                    "timed Yandex lyrics unavailable; falling back to plain lyrics"
+                );
+            }
+        }
+        let path = YandexClient::path("/tracks/{trackId}/supplement", &[("trackId", track_id)]);
+        match client.get(&path).await {
+            Ok(value) => Ok(parse_lyrics(&value)),
+            Err(RumpError::Provider(message))
+                if message.contains("404")
+                    || message.to_ascii_lowercase().contains("not found")
+                    || message.to_ascii_lowercase().contains("not-found") =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub async fn fetch_search_catalog(&self, query: &str) -> Result<Vec<SearchResult>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -607,6 +743,14 @@ impl MusicProvider for YandexProvider {
         self.fetch_user_playlists().await
     }
 
+    async fn create_playlist(&self, title: &str) -> Result<PlaylistSummary> {
+        YandexProvider::create_playlist(self, title).await
+    }
+
+    async fn add_track_to_playlist(&self, uid: &str, kind: &str, track: &Track) -> Result<()> {
+        YandexProvider::add_track_to_playlist(self, uid, kind, track).await
+    }
+
     async fn user_artists(&self) -> Result<Vec<ArtistSummary>> {
         self.fetch_user_artists().await
     }
@@ -629,6 +773,12 @@ impl MusicProvider for YandexProvider {
 
     async fn report_play(&self, track: &Track) -> Result<()> {
         self.send_play_report(track).await
+    }
+
+    async fn lyrics(&self, track: &Track) -> Result<Option<String>> {
+        let track_id = yandex_track_id(track)
+            .ok_or_else(|| RumpError::Invalid("track is not a Yandex track".into()))?;
+        self.fetch_lyrics(track_id).await
     }
 }
 
@@ -660,6 +810,95 @@ pub fn parse_cover_url(raw: &str) -> String {
     }
 }
 
+/// Extracts full lyrics from a `/tracks/{id}/supplement` result (tolerates older shapes).
+fn parse_lyrics(value: &Value) -> Option<String> {
+    let lyrics = value.get("lyrics")?;
+    let text = match lyrics {
+        Value::String(text) => text.as_str(),
+        Value::Object(map) => ["fullLyrics", "full_lyrics", "lyrics", "text"]
+            .iter()
+            .find_map(|key| map.get(*key).and_then(Value::as_str))?,
+        _ => return None,
+    };
+    normalize_lyrics_text(text)
+}
+
+fn normalize_lyrics_text(text: &str) -> Option<String> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn lyrics_signature(track_id: &str, timestamp: u64) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, LYRICS_SECRET.as_bytes());
+    let tag = ring::hmac::sign(&key, format!("{track_id}{timestamp}").as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(tag.as_ref())
+}
+
+fn timed_lyrics_path(track_id: &str, timestamp: u64) -> Option<String> {
+    let numeric = track_id.split(':').next()?.trim();
+    if numeric.is_empty() || !numeric.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let signature = lyrics_signature(numeric, timestamp);
+    Some(format!(
+        "/tracks/{}/lyrics?format=LRC&timeStamp={timestamp}&sign={}",
+        encode_path_segment(track_id),
+        encode_path_segment(&signature)
+    ))
+}
+
+fn parse_timed_lyrics_url(value: &Value) -> Option<&str> {
+    value
+        .get("downloadUrl")
+        .or_else(|| value.get("download_url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+}
+
+async fn fetch_timed_lyrics(
+    client: &YandexClient,
+    track_id: &str,
+    timestamp: u64,
+) -> Result<Option<String>> {
+    let Some(path) = timed_lyrics_path(track_id, timestamp) else {
+        return Ok(None);
+    };
+    let value = client.get_with_user_agent(&path, LYRICS_USER_AGENT).await?;
+    let Some(url) = parse_timed_lyrics_url(&value) else {
+        return Ok(None);
+    };
+    let raw = client.get_text_unauthenticated(url).await?;
+    Ok(normalize_lyrics_text(&raw))
+}
+
+fn playlist_insert_diff(track_id: &str, album_id: &str, at: usize) -> String {
+    json!([{
+        "op": "insert",
+        "at": at,
+        "tracks": [{ "id": track_id, "albumId": album_id }],
+    }])
+    .to_string()
+}
+
+fn parse_sequence_tracks(value: &Value) -> Vec<Track> {
+    value
+        .get("sequence")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("track").and_then(parse_track))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn parse_track(value: &Value) -> Option<Track> {
     let track_id = value
         .get("id")
@@ -686,6 +925,10 @@ fn parse_track(value: &Value) -> Option<Track> {
         .and_then(|album| album.get("title"))
         .and_then(Value::as_str)
         .map(String::from);
+    let album_id = albums
+        .and_then(|items| items.first())
+        .and_then(|album| album.get("id"))
+        .and_then(value_to_string);
     let duration_ms = value
         .get("durationMs")
         .or_else(|| value.get("duration_ms"))
@@ -706,6 +949,7 @@ fn parse_track(value: &Value) -> Option<Track> {
         title,
         artists,
         album,
+        album_id,
         duration_ms,
         cover_url,
     ))
@@ -913,6 +1157,20 @@ mod tests {
     }
 
     #[test]
+    fn playlist_insert_diff_matches_api_shape() {
+        let diff = playlist_insert_diff("20599729", "2347459", 3);
+        let parsed: Value = serde_json::from_str(&diff).expect("diff json");
+        assert_eq!(
+            parsed,
+            json!([{
+                "op": "insert",
+                "at": 3,
+                "tracks": [{ "id": "20599729", "albumId": "2347459" }],
+            }])
+        );
+    }
+
+    #[test]
     fn signed_url_matches_yaamp_algorithm() {
         let url = build_signed_stream_url("example.com", "/media/123.mp3", "1700000000", "sig");
         let expected_sign = md5_hex(b"XGRlBW9FXlekgbPRRHuSiAmedia/123.mp3sig");
@@ -923,12 +1181,77 @@ mod tests {
     }
 
     #[test]
+    fn lyrics_hmac_matches_reference() {
+        assert_eq!(
+            lyrics_signature("178499", 1_700_000_000),
+            "qndY6ImJJK7q0trli8We9RroWgmarnLxTRF6tmgXIx8="
+        );
+        assert_eq!(
+            lyrics_signature("178499", 1_700_000_001),
+            "UBeQwyq/nmTE27hBsxI3dKCCcAvEMVJeJRMhf71bh9g="
+        );
+    }
+
+    #[test]
+    fn timed_lyrics_path_encodes_signature_and_rejects_non_numeric() {
+        let path = timed_lyrics_path("178499", 1_700_000_001).expect("path");
+        assert!(path.starts_with("/tracks/178499/lyrics?format=LRC&timeStamp=1700000001&sign="));
+        assert!(path.contains("UBeQwyq%2FnmTE27hBsxI3dKCCcAvEMVJeJRMhf71bh9g%3D"));
+        assert!(timed_lyrics_path("abc", 1).is_none());
+        assert!(timed_lyrics_path("", 1).is_none());
+    }
+
+    #[test]
+    fn parses_timed_lyrics_download_url() {
+        assert_eq!(
+            parse_timed_lyrics_url(&json!({"downloadUrl": "https://s3.example/lrc"})),
+            Some("https://s3.example/lrc")
+        );
+        assert_eq!(
+            parse_timed_lyrics_url(&json!({"download_url": " https://s3.example/other "})),
+            Some("https://s3.example/other")
+        );
+        assert_eq!(parse_timed_lyrics_url(&json!({})), None);
+        assert_eq!(parse_timed_lyrics_url(&json!({"downloadUrl": "  "})), None);
+    }
+
+    #[test]
+    fn parses_track_lyrics_supplement() {
+        let value = json!({
+            "lyrics": {
+                "lyrics": "preview line",
+                "hasRights": true,
+                "fullLyrics": "full line one\nfull line two",
+                "textLanguage": "en"
+            }
+        });
+        assert_eq!(
+            parse_lyrics(&value).as_deref(),
+            Some("full line one\nfull line two")
+        );
+        assert_eq!(
+            parse_lyrics(&json!({"lyrics": "plain string"})).as_deref(),
+            Some("plain string")
+        );
+        assert_eq!(
+            parse_lyrics(&json!({"lyrics": {"lyrics": "preview"}})).as_deref(),
+            Some("preview")
+        );
+        assert_eq!(parse_lyrics(&json!({"lyrics": null})), None);
+        assert_eq!(parse_lyrics(&json!({})), None);
+        assert_eq!(
+            parse_lyrics(&json!({"lyrics": {"fullLyrics": "   "}})),
+            None
+        );
+    }
+
+    #[test]
     fn parses_yandex_track_json() {
         let value = json!({
             "id": 12345,
             "title": "Song",
             "artists": [{"name": "Artist A"}, {"name": "Artist B"}],
-            "albums": [{"title": "Album X", "coverUri": "avatars.yandex.net/x%%"}],
+            "albums": [{"id": 777, "title": "Album X", "coverUri": "avatars.yandex.net/x%%"}],
             "durationMs": 210000,
             "coverUri": "//avatars.yandex.net/cover/%%"
         });
@@ -937,6 +1260,7 @@ mod tests {
         assert_eq!(track.title, "Song");
         assert_eq!(track.artists, vec!["Artist A", "Artist B"]);
         assert_eq!(track.album.as_deref(), Some("Album X"));
+        assert_eq!(track.album_id.as_deref(), Some("777"));
         assert_eq!(track.duration_ms, 210_000);
         assert_eq!(
             track.cover_url.as_deref(),
@@ -1109,8 +1433,12 @@ mod tests {
 
         assert!(parse_suggest_best(&json!({"best": null})).is_none());
         assert!(parse_suggest_best(&json!({})).is_none());
-        assert!(parse_suggest_best(&json!({"best": {"type": "track", "result": {"id": 1}}})).is_none());
-        assert!(parse_suggest_best(&json!({"best": {"type": "artist", "result": {"id": 1}}})).is_none());
+        assert!(
+            parse_suggest_best(&json!({"best": {"type": "track", "result": {"id": 1}}})).is_none()
+        );
+        assert!(
+            parse_suggest_best(&json!({"best": {"type": "artist", "result": {"id": 1}}})).is_none()
+        );
 
         let search = vec![
             SearchResult {

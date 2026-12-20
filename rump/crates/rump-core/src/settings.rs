@@ -153,9 +153,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.equalizer.enabled = true;
         settings.equalizer.preamp_db = 3.5;
-        settings.equalizer.bands = vec![
-            -4.0, -2.0, 0.0, 1.5, 5.0, 4.0, 2.0, 0.0, -1.0, -3.0,
-        ];
+        settings.equalizer.bands = vec![-4.0, -2.0, 0.0, 1.5, 5.0, 4.0, 2.0, 0.0, -1.0, -3.0];
         settings.save_to(&paths).expect("save");
 
         let loaded = Settings::load_from(&paths);

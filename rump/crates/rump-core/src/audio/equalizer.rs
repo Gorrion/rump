@@ -1,4 +1,4 @@
-use crate::model::{EqualizerSettings, EQUALIZER_BAND_COUNT, EQUALIZER_BAND_FREQS};
+use crate::model::{EQUALIZER_BAND_COUNT, EQUALIZER_BAND_FREQS, EqualizerSettings};
 
 /// Reasonable musical Q for a 10-band graphic EQ (octave-ish spacing).
 const FILTER_Q: f64 = 1.4;
@@ -83,10 +83,8 @@ impl Equalizer {
         if self.channels != channels {
             self.channels = channels;
             self.state.clear();
-            self.state.resize(
-                channels * EQUALIZER_BAND_COUNT,
-                BiquadState::default(),
-            );
+            self.state
+                .resize(channels * EQUALIZER_BAND_COUNT, BiquadState::default());
         }
 
         self.process_frames(samples, channels, frames);
@@ -312,7 +310,10 @@ mod tests {
         let cut = rms(&buffer[frames / 2..]);
         let ratio = cut / baseline;
         assert!(ratio < 0.5, "expected clear cut, ratio was {ratio}");
-        assert!(ratio > 0.1, "unexpected over-attenuation, ratio was {ratio}");
+        assert!(
+            ratio > 0.1,
+            "unexpected over-attenuation, ratio was {ratio}"
+        );
     }
 
     #[test]

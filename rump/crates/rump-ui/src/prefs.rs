@@ -15,6 +15,10 @@ pub enum SelectedPlaylist {
         kind: String,
         title: String,
     },
+    Wave {
+        track_id: String,
+        label: String,
+    },
 }
 
 impl SelectedPlaylist {
@@ -23,8 +27,19 @@ impl SelectedPlaylist {
             Self::MyWave => "My Wave",
             Self::Liked => "Liked",
             Self::User { title, .. } => title,
+            Self::Wave { label, .. } => label,
         }
     }
+}
+
+/// Number of recently started song-seeded waves remembered in the UI.
+pub const RECENT_WAVES_LIMIT: usize = 10;
+
+/// A wave generated from a song, remembered for the playlist dropdown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentWave {
+    pub track_id: String,
+    pub label: String,
 }
 
 /// Minimum and maximum inner window size persisted across runs (matches the
@@ -52,7 +67,7 @@ pub fn clamp_window_size(width: f32, height: f32) -> [f32; 2] {
 }
 
 /// UI-owned preferences kept separate from core `settings.json` so daemon saves cannot clobber them.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiState {
     pub last_playlist: Option<SelectedPlaylist>,
@@ -60,8 +75,34 @@ pub struct UiState {
     pub window_width: Option<f32>,
     /// Last persisted inner window height in points.
     pub window_height: Option<f32>,
+    /// Whether the playback controls widget was visible.
+    pub show_controls: bool,
+    /// Whether the playlist widget was visible.
+    pub show_playlist: bool,
+    /// Whether the visualizer widget was visible.
+    pub show_viz: bool,
     /// Whether the equalizer widget was visible.
     pub show_eq: bool,
+    /// Whether lyrics are shown in the visualizer.
+    pub show_lyrics: bool,
+    /// Last song-seeded waves, most recent first.
+    pub recent_waves: Vec<RecentWave>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            last_playlist: None,
+            window_width: None,
+            window_height: None,
+            show_controls: true,
+            show_playlist: true,
+            show_viz: true,
+            show_eq: false,
+            show_lyrics: false,
+            recent_waves: Vec::new(),
+        }
+    }
 }
 
 impl UiState {
@@ -142,11 +183,44 @@ impl UiState {
         true
     }
 
-    pub fn set_show_eq(&mut self, path: &Path, show_eq: bool) {
-        if self.show_eq == show_eq {
+    /// Records a wave as most recent, deduping by track id and keeping only the last 10.
+    pub fn push_recent_wave(&mut self, path: &Path, wave: RecentWave) {
+        self.recent_waves
+            .retain(|existing| existing.track_id != wave.track_id);
+        self.recent_waves.insert(0, wave);
+        self.recent_waves.truncate(RECENT_WAVES_LIMIT);
+        if let Err(err) = self.save(path) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to save UI state"
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_visibility(
+        &mut self,
+        path: &Path,
+        show_controls: bool,
+        show_playlist: bool,
+        show_viz: bool,
+        show_eq: bool,
+        show_lyrics: bool,
+    ) {
+        if self.show_controls == show_controls
+            && self.show_playlist == show_playlist
+            && self.show_viz == show_viz
+            && self.show_eq == show_eq
+            && self.show_lyrics == show_lyrics
+        {
             return;
         }
+        self.show_controls = show_controls;
+        self.show_playlist = show_playlist;
+        self.show_viz = show_viz;
         self.show_eq = show_eq;
+        self.show_lyrics = show_lyrics;
         if let Err(err) = self.save(path) {
             tracing::warn!(
                 path = %path.display(),
@@ -211,6 +285,92 @@ mod tests {
             .title(),
             "Focus"
         );
+        assert_eq!(
+            SelectedPlaylist::Wave {
+                track_id: "42".into(),
+                label: "Wave by the Song - Artist".into(),
+            }
+            .title(),
+            "Wave by the Song - Artist"
+        );
+    }
+
+    #[test]
+    fn recent_waves_dedupe_limit_and_roundtrip() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("ui-state.json");
+        let mut state = UiState::default();
+        let wave = |id: usize| RecentWave {
+            track_id: format!("{id}"),
+            label: format!("Wave by the Song {id} - Artist"),
+        };
+
+        state.push_recent_wave(&path, wave(0));
+        for id in 1..=RECENT_WAVES_LIMIT + 2 {
+            state.push_recent_wave(&path, wave(id));
+        }
+        assert_eq!(state.recent_waves.len(), RECENT_WAVES_LIMIT);
+        assert_eq!(
+            state.recent_waves[0].track_id,
+            (RECENT_WAVES_LIMIT + 2).to_string()
+        );
+        assert!(state.recent_waves.iter().all(|w| w.track_id != "0"));
+
+        // Re-selecting an older wave moves it to the front without duplicating it.
+        let older = state.recent_waves[4].clone();
+        state.push_recent_wave(&path, older.clone());
+        assert_eq!(state.recent_waves.len(), RECENT_WAVES_LIMIT);
+        assert_eq!(state.recent_waves[0], older);
+        assert_eq!(
+            state
+                .recent_waves
+                .iter()
+                .filter(|w| w.track_id == older.track_id)
+                .count(),
+            1
+        );
+
+        let loaded = UiState::load(&path);
+        assert_eq!(loaded.recent_waves, state.recent_waves);
+    }
+
+    #[test]
+    fn widget_visibility_roundtrip_and_defaults() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("ui-state.json");
+
+        let defaults = UiState::default();
+        assert!(defaults.show_controls);
+        assert!(defaults.show_playlist);
+        assert!(defaults.show_viz);
+        assert!(!defaults.show_eq);
+        assert!(!defaults.show_lyrics);
+
+        let legacy = dir.path().join("legacy.json");
+        std::fs::write(&legacy, r#"{"show_eq":true}"#).expect("write");
+        let loaded = UiState::load(&legacy);
+        assert!(loaded.show_controls);
+        assert!(loaded.show_playlist);
+        assert!(loaded.show_viz);
+        assert!(loaded.show_eq);
+        assert!(!loaded.show_lyrics);
+
+        let mut state = UiState::default();
+        state.set_visibility(&path, true, false, true, false, true);
+        let loaded = UiState::load(&path);
+        assert!(loaded.show_controls);
+        assert!(!loaded.show_playlist);
+        assert!(loaded.show_viz);
+        assert!(!loaded.show_eq);
+        assert!(loaded.show_lyrics);
+
+        state.set_visibility(&path, false, false, true, true, false);
+        let loaded = UiState::load(&path);
+        assert!(!loaded.show_controls);
+        assert!(!loaded.show_playlist);
+        assert!(loaded.show_viz);
+        assert!(loaded.show_eq);
+        assert!(!loaded.show_lyrics);
     }
 
     #[test]
@@ -237,7 +397,7 @@ mod tests {
         assert_eq!(loaded.window_height, Some(810.0));
         assert_eq!(loaded.window_size_or_default(), [420.0, 810.0]);
 
-        state.set_show_eq(&path, true);
+        state.set_visibility(&path, true, true, true, true, false);
         assert!(UiState::load(&path).show_eq);
     }
 

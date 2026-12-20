@@ -2,7 +2,7 @@ use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rump_core::{Engine, EngineOptions, IpcClient, Paths, PlaybackStatus};
+use rump_core::{Engine, EngineOptions, IpcClient, Paths, PlaybackStatus, Track};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -127,6 +127,115 @@ async fn local_playback_pipeline_with_null_output() {
 
     engine.set_volume(35).expect("volume");
     assert_eq!(engine.snapshot().volume, 35);
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_playback_keeps_queue_and_advances_within_context() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, audio) = test_engine(&dir, None).await;
+    let music = dir.path().join("music");
+    let second = music.join("second.wav");
+    let third = music.join("third.wav");
+    write_test_wav(&second, 5.0, 550.0);
+    write_test_wav(&third, 5.0, 660.0);
+
+    let queue_track = Track::local(audio.clone(), "Sample", 5000);
+    engine
+        .play_tracks(vec![queue_track.clone()], Some(0), Some("playlist".into()))
+        .await
+        .expect("queue play");
+    wait_for(
+        || engine.snapshot().status == PlaybackStatus::Playing,
+        Duration::from_secs(3),
+        "queue track playing",
+    )
+    .await;
+    assert_eq!(engine.snapshot().queue_index, Some(0));
+
+    let context = vec![
+        Track::local(second.clone(), "Second", 5000),
+        Track::local(third.clone(), "Third", 5000),
+    ];
+    rump_core::dispatch(
+        &engine,
+        "play_tracks",
+        &json!({
+            "tracks": context,
+            "start": 0,
+            "source": "history",
+            "replace_queue": false
+        }),
+    )
+    .await
+    .expect("transient play");
+    wait_for(
+        || {
+            engine.snapshot().status == PlaybackStatus::Playing
+                && engine
+                    .snapshot()
+                    .track
+                    .is_some_and(|track| track.title == "Second")
+        },
+        Duration::from_secs(3),
+        "transient track playing",
+    )
+    .await;
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.source.as_deref(), Some("history"));
+    assert_eq!(snapshot.queue_len, 1);
+    assert_eq!(snapshot.queue_index, None);
+    let queue = engine.queue_snapshot();
+    assert_eq!(queue.tracks, vec![queue_track.clone()]);
+    assert_eq!(queue.current_index, None);
+
+    engine.next().await.expect("next in context");
+    wait_for(
+        || {
+            engine.snapshot().status == PlaybackStatus::Playing
+                && engine
+                    .snapshot()
+                    .track
+                    .is_some_and(|track| track.title == "Third")
+        },
+        Duration::from_secs(3),
+        "next transient track",
+    )
+    .await;
+    assert_eq!(engine.snapshot().queue_index, None);
+    assert_eq!(engine.queue_snapshot().tracks, vec![queue_track.clone()]);
+
+    engine.previous().await.expect("previous in context");
+    wait_for(
+        || {
+            engine.snapshot().status == PlaybackStatus::Playing
+                && engine
+                    .snapshot()
+                    .track
+                    .is_some_and(|track| track.title == "Second")
+        },
+        Duration::from_secs(3),
+        "previous transient track",
+    )
+    .await;
+
+    engine.queue_play(0).await.expect("queue_play");
+    wait_for(
+        || {
+            engine.snapshot().status == PlaybackStatus::Playing
+                && engine
+                    .snapshot()
+                    .track
+                    .is_some_and(|track| track.title == "Sample")
+        },
+        Duration::from_secs(3),
+        "queue playback restored",
+    )
+    .await;
+    assert_eq!(engine.snapshot().queue_index, Some(0));
+    assert_eq!(engine.queue_snapshot().current_index, Some(0));
+
+    engine.stop().await.expect("stop");
     engine.shutdown().await;
 }
 

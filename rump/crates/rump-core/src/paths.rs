@@ -71,6 +71,11 @@ impl Paths {
     pub fn streams_cache_dir(&self) -> PathBuf {
         self.cache_dir.join("streams")
     }
+
+    /// Private browser profile used for interactive Yandex sign-in.
+    pub fn browser_login_profile_dir(&self) -> PathBuf {
+        self.config_dir.join("browser-login-profile")
+    }
 }
 
 fn xdg_dir(var: &str, fallback: &str) -> PathBuf {

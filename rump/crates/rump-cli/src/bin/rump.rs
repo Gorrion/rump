@@ -1,16 +1,16 @@
 use std::io::Read;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use rump_cli::{
     format_albums, format_artists, format_auth, format_history, format_playlists, format_queue,
-    format_search, format_snapshot, format_stations, open_browser, parse_position, pretty_json,
-    print_stdout,
+    format_search, format_snapshot, format_stations, parse_position, pretty_json, print_stdout,
 };
 use rump_core::{
     AlbumSummary, ArtistSummary, HistoryEntry, IpcClient, PlayerSnapshot, QueueSnapshot, RumpError,
-    SearchResponse, Station, YANDEX_OAUTH_AUTHORIZE_URL,
+    SearchResponse, Station,
 };
 use serde_json::{Value, json};
 
@@ -102,7 +102,7 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum AuthCommand {
-    /// Log in through the default browser (Yandex OAuth device flow).
+    /// Log in through a browser window (the token is captured automatically).
     Login,
     /// Store a token in the private token file (reads stdin when omitted).
     Set { token: Option<String> },
@@ -284,26 +284,31 @@ fn execute(client: &mut IpcClient, command: Command) -> Result<Output> {
         }
         Command::Auth { command } => match command {
             AuthCommand::Login => {
-                let status = client.call("auth_status", json!({}))?;
-                if status
-                    .get("configured")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    bail!(
-                        "Yandex Music is already connected; run `rump auth clear` to log in again"
-                    );
-                }
-                let opened = open_browser(YANDEX_OAUTH_AUTHORIZE_URL);
-                eprintln!("Open {YANDEX_OAUTH_AUTHORIZE_URL}");
+                let mut value = client.call("auth_login_start", json!({}))?;
                 eprintln!(
-                    "Log in, then copy the address-bar link with #access_token (or the token itself) and paste it here:"
+                    "Opened a browser window for Yandex sign-in. Finish the login there and rump will connect automatically..."
                 );
-                if !opened {
-                    eprintln!("(could not launch a browser; open the link above manually)");
+                loop {
+                    if value
+                        .get("configured")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+                    let pending = value
+                        .get("pending")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !pending {
+                        if let Some(error) = value.get("error").and_then(Value::as_str) {
+                            bail!("login failed: {error}");
+                        }
+                        bail!("login did not complete (browser window closed or cancelled)");
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                    value = client.call("auth_login_status", json!({}))?;
                 }
-                let token = read_token_line_from_stdin()?;
-                let value = client.call("auth_set", json!({ "token": token }))?;
                 let text = format!("Logged in.\n{}", format_auth(&value));
                 (value, text)
             }
@@ -353,20 +358,6 @@ fn read_token_from_stdin() -> Result<String> {
     let token = input.trim();
     if token.is_empty() {
         bail!("no token provided (pass it as an argument or pipe it on stdin)");
-    }
-    Ok(token.to_string())
-}
-
-fn read_token_line_from_stdin() -> Result<String> {
-    use std::io::BufRead;
-    let mut line = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .context("failed to read token from stdin")?;
-    let token = line.trim();
-    if token.is_empty() {
-        bail!("no redirect link or token provided");
     }
     Ok(token.to_string())
 }

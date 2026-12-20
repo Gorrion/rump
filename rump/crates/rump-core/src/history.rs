@@ -84,6 +84,7 @@ mod tests {
             title: format!("Title {id}"),
             artists: vec!["Artist".into()],
             album: None,
+            album_id: None,
             duration_ms: 1000,
             cover_url: None,
             source: TrackSource::Local {

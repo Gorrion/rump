@@ -132,10 +132,9 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
                 next.bands = bands
                     .iter()
                     .map(|value| {
-                        value
-                            .as_f64()
-                            .map(|v| v as f32)
-                            .ok_or_else(|| RumpError::Invalid("equalizer gains must be numeric".into()))
+                        value.as_f64().map(|v| v as f32).ok_or_else(|| {
+                            RumpError::Invalid("equalizer gains must be numeric".into())
+                        })
                     })
                     .collect::<Result<Vec<_>>>()?;
                 changed = true;
@@ -155,7 +154,11 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
                 .unwrap_or_default();
             let start = params.u64("start").map(|v| v as usize);
             let source = params.str("source").map(String::from);
-            engine.play_tracks(tracks, start, source).await?;
+            if params.bool("replace_queue", true) {
+                engine.play_tracks(tracks, start, source).await?;
+            } else {
+                engine.play_tracks_transient(tracks, start, source).await?;
+            }
             Ok(json!({
                 "state": engine.snapshot(),
                 "queue": engine.queue_snapshot(),
@@ -219,6 +222,18 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
             }
             to_json(&engine.snapshot())
         }
+        "wave" | "wave_by_track" | "wave_by_song" => {
+            let track_id = params
+                .id_str("track_id")
+                .or_else(|| params.id_str("id"))
+                .ok_or_else(|| RumpError::Invalid("missing parameter 'track_id'".into()))?;
+            if params.bool("autoplay", true) {
+                engine.wave_by_track(&track_id).await?;
+            } else {
+                engine.load_wave_by_track(&track_id).await?;
+            }
+            to_json(&engine.snapshot())
+        }
         "radio" | "setRotor" | "station" => {
             let station_id = params
                 .id_str("id")
@@ -233,7 +248,11 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
                 .id_str("id")
                 .or_else(|| params.id_str("artist_id"))
                 .ok_or_else(|| RumpError::Invalid("missing parameter 'id'".into()))?;
-            engine.artist(&artist_id).await?;
+            if params.bool("replace_queue", true) {
+                engine.artist(&artist_id).await?;
+            } else {
+                engine.artist_transient(&artist_id).await?;
+            }
             to_json(&engine.snapshot())
         }
         "album" | "setAlbum" => {
@@ -241,7 +260,11 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
                 .id_str("id")
                 .or_else(|| params.id_str("album_id"))
                 .ok_or_else(|| RumpError::Invalid("missing parameter 'id'".into()))?;
-            engine.album(&album_id).await?;
+            if params.bool("replace_queue", true) {
+                engine.album(&album_id).await?;
+            } else {
+                engine.album_transient(&album_id).await?;
+            }
             to_json(&engine.snapshot())
         }
         "artist_albums" | "artistAlbums" => {
@@ -274,6 +297,27 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
             to_json(&engine.snapshot())
         }
         "playlists" | "user_playlists" => to_json(&engine.user_playlists().await?),
+        "playlist_add_track" | "add_to_playlist" => {
+            let uid = params
+                .id_str("uid")
+                .ok_or_else(|| RumpError::Invalid("missing parameter 'uid'".into()))?;
+            let kind = params
+                .id_str("kind")
+                .ok_or_else(|| RumpError::Invalid("missing parameter 'kind'".into()))?;
+            let track = params.track("track")?;
+            engine.add_track_to_playlist(&uid, &kind, &track).await?;
+            Ok(json!({ "added": true }))
+        }
+        "playlist_create" | "create_playlist" => {
+            let title = params
+                .str("title")
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .ok_or_else(|| RumpError::Invalid("missing parameter 'title'".into()))?;
+            let track = params.track("track")?;
+            let playlist = engine.create_playlist_with_track(title, &track).await?;
+            to_json(&playlist)
+        }
         "artists" | "user_artists" => to_json(&engine.user_artists().await?),
         "albums" | "user_albums" => to_json(&engine.user_albums().await?),
         "stations" => to_json(&engine.stations().await?),
@@ -285,6 +329,10 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
         "dislike" | "setDislike" => {
             engine.dislike_current().await?;
             to_json(&engine.snapshot())
+        }
+        "lyrics" | "lyric" => {
+            let lyrics = engine.lyrics_current().await?;
+            Ok(json!({ "lyrics": lyrics }))
         }
 
         "auth_set" => {
@@ -304,6 +352,19 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
             Ok(value)
         }
         "auth_status" => auth_status_json(engine, None),
+        "auth_login_start" | "auth_login" => {
+            engine.start_browser_login().await?;
+            auth_login_status_json(engine)
+        }
+        "auth_login_status" => auth_login_status_json(engine),
+        "auth_login_cancel" => {
+            let cancelled = engine.cancel_browser_login();
+            let mut value = auth_login_status_json(engine)?;
+            if let Value::Object(map) = &mut value {
+                map.insert("cancelled".into(), Value::Bool(cancelled));
+            }
+            Ok(value)
+        }
 
         other => Err(RumpError::Invalid(format!("unknown action '{other}'"))),
     }
@@ -338,6 +399,7 @@ pub fn snapshot_json(snapshot: &PlayerSnapshot) -> Value {
         "error": snapshot.error,
         "audioBackend": snapshot.audio_backend,
         "yandexConfigured": snapshot.yandex_configured,
+        "yandexLoginPending": snapshot.yandex_login_pending,
         "httpPort": snapshot.http_port,
         "equalizer": snapshot.equalizer,
     })
@@ -359,6 +421,19 @@ fn auth_status_json(engine: &Engine, source: Option<TokenSource>) -> Result<Valu
         "tokenPath": engine.token_store().path(),
         "envVars": TOKEN_ENV_VARS,
     }))
+}
+
+fn auth_login_status_json(engine: &Engine) -> Result<Value> {
+    let (pending, error) = engine.browser_login_status();
+    let mut value = auth_status_json(engine, None)?;
+    if let Value::Object(map) = &mut value {
+        map.insert("pending".into(), Value::Bool(pending));
+        map.insert(
+            "error".into(),
+            error.map(Value::String).unwrap_or(Value::Null),
+        );
+    }
+    Ok(value)
 }
 
 fn to_json<T: serde::Serialize>(value: &T) -> Result<Value> {
@@ -400,6 +475,14 @@ impl<'a> Params<'a> {
             Value::String(text) => text.trim().parse::<f32>().ok(),
             _ => None,
         })
+    }
+
+    fn track(&self, key: &str) -> Result<Track> {
+        let value = self
+            .get(key)
+            .ok_or_else(|| RumpError::Invalid(format!("missing parameter '{key}'")))?;
+        serde_json::from_value(value.clone())
+            .map_err(|err| RumpError::Invalid(format!("invalid parameter '{key}': {err}")))
     }
 
     /// Accepts string ids and numeric ids (Yandex often returns numbers).

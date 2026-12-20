@@ -121,6 +121,7 @@ mod tests {
             title: format!("Track {n}"),
             artists: vec![],
             album: None,
+            album_id: None,
             duration_ms: 0,
             cover_url: None,
             source: TrackSource::Local {

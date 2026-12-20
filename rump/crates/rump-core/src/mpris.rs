@@ -738,6 +738,7 @@ mod tests {
             "Track Title",
             vec!["Artist A".to_string(), "Artist B".to_string()],
             Some("Album".to_string()),
+            Some("456".to_string()),
             180_000,
             Some("https://example.invalid/cover.jpg".to_string()),
         );

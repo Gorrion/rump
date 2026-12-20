@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ use serde_json::{Value, json};
 use crate::equalizer::equalizer_ui;
 use crate::hotkeys::{self, HotkeyAction, IN_APP_HOTKEYS};
 use crate::icons::{Icon, IconButton, paint_icon};
-use crate::prefs::{SelectedPlaylist, UiState};
+use crate::prefs::{RecentWave, SelectedPlaylist, UiState};
 use crate::state::{
     Notice, Reply, SharedModel, SpawnedDaemon, UiCommand, Versions, lock_model, open_in_browser,
 };
@@ -35,6 +36,7 @@ const VIZ_HEIGHT_WITH_EQ: f32 = 64.0;
 const PLAYLIST_GAP: f32 = 6.0;
 const WINDOW_SIZE_DEBOUNCE: Duration = Duration::from_millis(400);
 const EQ_SEND_INTERVAL: Duration = Duration::from_millis(80);
+const QUEUE_ROW_HEIGHT: f32 = 21.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -90,6 +92,82 @@ enum SearchAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddToPlaylistPending {
+    Add,
+    Create,
+}
+
+struct AddToPlaylistDialog {
+    track: Track,
+    filter: String,
+    new_title: String,
+    pending: Option<(AddToPlaylistPending, Receiver<Reply>)>,
+    error: Option<String>,
+}
+
+impl AddToPlaylistDialog {
+    fn new(track: Track) -> Self {
+        Self {
+            track,
+            filter: String::new(),
+            new_title: String::new(),
+            pending: None,
+            error: None,
+        }
+    }
+}
+
+enum PlaylistDialogAction {
+    Add(PlaylistSummary),
+    Create(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SongContextMenuAction {
+    AddToPlaylist,
+    Wave,
+}
+
+#[derive(Debug, Clone)]
+struct SongContextMenuState {
+    track: Track,
+    pos: egui::Pos2,
+    item_rects: Vec<egui::Rect>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LyricLine {
+    time_ms: u64,
+    text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ParsedLyrics {
+    timed: bool,
+    lines: Vec<LyricLine>,
+}
+
+const LYRICS_SCROLL_DURATION: Duration = Duration::from_millis(320);
+const LYRICS_FONT_MAX: f32 = 26.0;
+const LYRICS_FONT_MIN: f32 = 11.0;
+const LYRICS_NEXT_FONT_RATIO: f32 = 0.8;
+const LYRICS_NEXT_FONT_MIN: f32 = 9.5;
+const LYRICS_LINE_HEIGHT_EM: f32 = 1.3;
+
+#[derive(Debug, Clone, Default)]
+struct LyricsAnimation {
+    last_index: Option<usize>,
+    transition: Option<LyricsTransition>,
+}
+
+#[derive(Debug, Clone)]
+struct LyricsTransition {
+    from: usize,
+    to: usize,
+    started_at: Instant,
+}
+
 pub struct RumpApp {
     socket: PathBuf,
     shared: SharedModel,
@@ -108,6 +186,8 @@ pub struct RumpApp {
     tab: Tab,
     service: Service,
     viz_height: f32,
+    queue_follow_track: Option<String>,
+    queue_scroll_target: Option<f32>,
     search_query: String,
     searching: bool,
     search_results: Option<SearchResponse>,
@@ -125,6 +205,7 @@ pub struct RumpApp {
     playlists_loaded: bool,
     selected_playlist: Option<SelectedPlaylist>,
     playlist_filter: String,
+    add_to_playlist: Option<AddToPlaylistDialog>,
     ui_state: UiState,
     ui_state_path: PathBuf,
     restore_pending: bool,
@@ -140,6 +221,12 @@ pub struct RumpApp {
     show_playlist: bool,
     show_viz: bool,
     show_eq: bool,
+    show_lyrics: bool,
+    lyrics_parsed: ParsedLyrics,
+    lyrics_track_id: Option<String>,
+    lyrics_pending: Option<(String, Receiver<Reply>)>,
+    lyrics_anim: LyricsAnimation,
+    state_updated_at: Instant,
 
     eq_draft: EqualizerSettings,
     eq_synced_snapshot: EqualizerSettings,
@@ -172,7 +259,11 @@ impl RumpApp {
         apply_visuals(&cc.egui_ctx);
         let ui_state_path = UiState::path();
         let selected_playlist = ui_state.last_playlist.clone();
+        let show_controls = ui_state.show_controls;
+        let show_playlist = ui_state.show_playlist;
+        let show_viz = ui_state.show_viz;
         let show_eq = ui_state.show_eq;
+        let show_lyrics = ui_state.show_lyrics;
         let restore_pending = selected_playlist.is_some();
         let eq_draft = EqualizerSettings::default();
         Self {
@@ -191,6 +282,8 @@ impl RumpApp {
             tab: Tab::Queue,
             service: Service::Yandex,
             viz_height: VIZ_HEIGHT,
+            queue_follow_track: None,
+            queue_scroll_target: None,
             search_query: String::new(),
             searching: false,
             search_results: None,
@@ -207,6 +300,7 @@ impl RumpApp {
             playlists_loaded: false,
             selected_playlist,
             playlist_filter: String::new(),
+            add_to_playlist: None,
             ui_state,
             ui_state_path,
             restore_pending,
@@ -216,10 +310,16 @@ impl RumpApp {
             login_input: String::new(),
             seek_preview: None,
             volume_preview: None,
-            show_controls: true,
-            show_playlist: true,
-            show_viz: true,
+            show_controls,
+            show_playlist,
+            show_viz,
             show_eq,
+            show_lyrics,
+            lyrics_parsed: ParsedLyrics::default(),
+            lyrics_track_id: None,
+            lyrics_pending: None,
+            lyrics_anim: LyricsAnimation::default(),
+            state_updated_at: Instant::now(),
             eq_draft: eq_draft.clone(),
             eq_synced_snapshot: eq_draft,
             eq_last_sent: None,
@@ -243,6 +343,7 @@ impl RumpApp {
         if versions.state != self.synced.state {
             self.snapshot = model.snapshot.clone();
             self.synced.state = versions.state;
+            self.state_updated_at = Instant::now();
             if self.volume_preview == Some(self.snapshot.volume) {
                 self.volume_preview = None;
             }
@@ -311,6 +412,7 @@ impl RumpApp {
         }
 
         self.poll_playlists_reply();
+        self.poll_add_to_playlist();
         self.poll_search_loads();
 
         let yandex = self.snapshot.yandex_configured;
@@ -326,6 +428,65 @@ impl RumpApp {
         }
 
         self.poll_login_reply();
+        self.poll_lyrics();
+        self.ensure_lyrics();
+    }
+
+    fn poll_lyrics(&mut self) {
+        let Some((track_id, rx)) = self.lyrics_pending.as_ref() else {
+            return;
+        };
+        let reply = match rx.try_recv() {
+            Ok(reply) => Some(Ok(reply)),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err("lyrics worker stopped".to_string())),
+        };
+        let Some(reply) = reply else {
+            return;
+        };
+        let track_id = track_id.clone();
+        self.lyrics_pending = None;
+        let text = match reply {
+            Ok(Ok(value)) => value
+                .get("lyrics")
+                .and_then(Value::as_str)
+                .map(String::from),
+            Ok(Err(_)) | Err(_) => None,
+        };
+        self.lyrics_track_id = Some(track_id);
+        self.lyrics_parsed = parse_lyrics(text.as_deref().unwrap_or(""));
+        self.lyrics_anim = LyricsAnimation::default();
+    }
+
+    fn ensure_lyrics(&mut self) {
+        let Some(track_id) = self.snapshot.track.as_ref().map(|track| track.id.clone()) else {
+            self.lyrics_parsed = ParsedLyrics::default();
+            self.lyrics_track_id = None;
+            self.lyrics_pending = None;
+            self.lyrics_anim = LyricsAnimation::default();
+            return;
+        };
+        if !self.show_lyrics {
+            return;
+        }
+        if self.lyrics_track_id.as_deref() == Some(track_id.as_str())
+            || self
+                .lyrics_pending
+                .as_ref()
+                .is_some_and(|(pending, _)| pending == &track_id)
+        {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.lyrics_pending = Some((track_id, rx));
+        self.lyrics_parsed = ParsedLyrics::default();
+        self.lyrics_track_id = None;
+        self.lyrics_anim = LyricsAnimation::default();
+        let _ = self.command_tx.send(UiCommand {
+            action: "lyrics".to_string(),
+            params: json!({}),
+            reply: Some(tx),
+        });
     }
 
     fn reset_playlists(&mut self) {
@@ -382,6 +543,244 @@ impl RumpApp {
         }
     }
 
+    fn open_add_to_playlist(&mut self, track: &Track) {
+        if track_yandex_id(track).is_none() {
+            return;
+        }
+        self.add_to_playlist = Some(AddToPlaylistDialog::new(track.clone()));
+        self.fetch_playlists();
+    }
+
+    fn poll_add_to_playlist(&mut self) {
+        let polled = self
+            .add_to_playlist
+            .as_ref()
+            .and_then(|dialog| dialog.pending.as_ref())
+            .and_then(|(_, rx)| match rx.try_recv() {
+                Ok(reply) => Some(Ok(reply)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("playlist worker stopped".to_string())),
+            });
+        let Some(polled) = polled else {
+            return;
+        };
+        let Some((pending, _)) = self
+            .add_to_playlist
+            .as_mut()
+            .and_then(|dialog| dialog.pending.take())
+        else {
+            return;
+        };
+        let outcome: std::result::Result<Option<PlaylistSummary>, String> = match polled {
+            Ok(Ok(value)) => {
+                let created = if pending == AddToPlaylistPending::Create {
+                    serde_json::from_value::<PlaylistSummary>(value).ok()
+                } else {
+                    None
+                };
+                Ok(created)
+            }
+            Ok(Err(err)) => Err(format!(
+                "{}: {err}",
+                match pending {
+                    AddToPlaylistPending::Add => "Failed to add track",
+                    AddToPlaylistPending::Create => "Failed to create playlist",
+                }
+            )),
+            Err(err) => Err(err),
+        };
+        match outcome {
+            Ok(created) => {
+                if let Some(playlist) = created
+                    && !self.playlists.iter().any(|existing| {
+                        existing.uid == playlist.uid && existing.kind == playlist.kind
+                    })
+                {
+                    self.playlists.insert(0, playlist);
+                }
+                self.add_to_playlist = None;
+            }
+            Err(error) => {
+                if let Some(dialog) = self.add_to_playlist.as_mut() {
+                    dialog.error = Some(error);
+                }
+            }
+        }
+    }
+
+    fn add_to_playlist_window(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.add_to_playlist.take() else {
+            return;
+        };
+        let playlists = self.playlists.clone();
+        let loading = self.playlists_rx.is_some();
+        let tx = self.command_tx.clone();
+        let mut open = true;
+        let mut cancel_clicked = false;
+        let mut requested: Option<PlaylistDialogAction> = None;
+        egui::Window::new("Add to playlist")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(280.0)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                ui.set_min_width(260.0);
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                ui.label(
+                    egui::RichText::new(truncate(&track_display(&dialog.track), 48))
+                        .size(11.0)
+                        .strong(),
+                );
+                ui.label(egui::RichText::new("Choose a playlist:").weak().size(10.0));
+                let busy = dialog.pending.is_some();
+                if !playlists.is_empty() {
+                    ui.add_enabled(
+                        !busy,
+                        egui::TextEdit::singleline(&mut dialog.filter)
+                            .hint_text("Filter playlists")
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Small),
+                    );
+                }
+                let query = dialog.filter.trim().to_lowercase();
+                let matching: Vec<&PlaylistSummary> = playlists
+                    .iter()
+                    .filter(|playlist| playlist_matches(&playlist.title, &query))
+                    .collect();
+                let row_width = (ui.available_width() - 4.0).max(120.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("add_to_playlist_list")
+                    .max_height(180.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if loading && playlists.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(10.0));
+                                ui.label(
+                                    egui::RichText::new("Loading playlists...")
+                                        .weak()
+                                        .size(10.0),
+                                );
+                            });
+                        } else if playlists.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No user playlists yet.")
+                                    .weak()
+                                    .size(10.0),
+                            );
+                        } else if matching.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No matching playlists.")
+                                    .weak()
+                                    .size(10.0),
+                            );
+                        } else {
+                            for playlist in matching {
+                                let label =
+                                    egui::RichText::new(truncate(&playlist.title, 40)).size(10.5);
+                                if ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new(label)
+                                            .min_size(egui::vec2(row_width, 19.0))
+                                            .small(),
+                                    )
+                                    .clicked()
+                                {
+                                    requested = Some(PlaylistDialogAction::Add(playlist.clone()));
+                                }
+                            }
+                        }
+                    });
+                ui.separator();
+                ui.label(egui::RichText::new("Create new playlist").weak().size(10.0));
+                let edit = ui.add_enabled(
+                    !busy,
+                    egui::TextEdit::singleline(&mut dialog.new_title)
+                        .hint_text("Playlist name")
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Small),
+                );
+                let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let can_create = !busy && !dialog.new_title.trim().is_empty();
+                let create_clicked = ui
+                    .add_enabled(
+                        can_create,
+                        egui::Button::new(egui::RichText::new("Create and add").size(10.5)).small(),
+                    )
+                    .clicked();
+                if (create_clicked || entered) && can_create {
+                    requested = Some(PlaylistDialogAction::Create(
+                        dialog.new_title.trim().to_string(),
+                    ));
+                }
+                if busy {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(10.0));
+                        let text = match dialog.pending.as_ref().map(|(kind, _)| *kind) {
+                            Some(AddToPlaylistPending::Create) => "Creating playlist...",
+                            _ => "Adding to playlist...",
+                        };
+                        ui.label(egui::RichText::new(text).weak().size(10.0));
+                    });
+                }
+                if let Some(error) = &dialog.error {
+                    ui.label(
+                        egui::RichText::new(truncate(error, 120))
+                            .size(10.0)
+                            .color(ERROR_COLOR),
+                    );
+                }
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(egui::RichText::new("Cancel").size(10.5)).small(),
+                    )
+                    .clicked()
+                {
+                    cancel_clicked = true;
+                }
+            });
+        if cancel_clicked {
+            open = false;
+        }
+        match requested {
+            Some(PlaylistDialogAction::Add(playlist)) => {
+                dialog.error = None;
+                let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                dialog.pending = Some((AddToPlaylistPending::Add, reply_rx));
+                let _ = tx.send(UiCommand {
+                    action: "playlist_add_track".to_string(),
+                    params: json!({
+                        "uid": playlist.uid,
+                        "kind": playlist.kind,
+                        "track": dialog.track.clone(),
+                    }),
+                    reply: Some(reply_tx),
+                });
+            }
+            Some(PlaylistDialogAction::Create(title)) => {
+                dialog.error = None;
+                let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                dialog.pending = Some((AddToPlaylistPending::Create, reply_rx));
+                let _ = tx.send(UiCommand {
+                    action: "playlist_create".to_string(),
+                    params: json!({
+                        "title": title,
+                        "track": dialog.track.clone(),
+                    }),
+                    reply: Some(reply_tx),
+                });
+            }
+            None => {}
+        }
+        if open {
+            self.add_to_playlist = Some(dialog);
+        }
+    }
+
     fn yandex_playlist_title(&self) -> String {
         match self.snapshot.source.as_deref() {
             Some("mywave") => "My Wave".to_string(),
@@ -391,6 +790,11 @@ impl RumpApp {
                 .as_ref()
                 .map(|playlist| playlist.title().to_string())
                 .unwrap_or_else(|| "Playlist".to_string()),
+            Some("wave") => self
+                .selected_playlist
+                .as_ref()
+                .map(|playlist| playlist.title().to_string())
+                .unwrap_or_else(|| "Wave".to_string()),
             _ => self
                 .selected_playlist
                 .as_ref()
@@ -411,6 +815,15 @@ impl RumpApp {
         self.restore_pending = false;
         self.ui_state
             .set_last_playlist(&self.ui_state_path, Some(playlist.clone()));
+        if let SelectedPlaylist::Wave { track_id, label } = &playlist {
+            self.ui_state.push_recent_wave(
+                &self.ui_state_path,
+                RecentWave {
+                    track_id: track_id.clone(),
+                    label: label.clone(),
+                },
+            );
+        }
         self.send_playlist_command(&playlist, true);
     }
 
@@ -427,7 +840,22 @@ impl RumpApp {
                 "playlist",
                 json!({ "uid": uid, "kind": kind, "autoplay": autoplay }),
             ),
+            SelectedPlaylist::Wave { track_id, .. } => send_cmd(
+                &self.command_tx,
+                "wave",
+                json!({ "track_id": track_id, "autoplay": autoplay }),
+            ),
         }
+    }
+
+    fn start_wave_by_track(&mut self, track: &Track) {
+        let Some(track_id) = track_yandex_id(track) else {
+            return;
+        };
+        self.select_playlist(SelectedPlaylist::Wave {
+            track_id: track_id.to_string(),
+            label: wave_by_song_label(track),
+        });
     }
 
     fn logout_yandex(&mut self) {
@@ -635,6 +1063,17 @@ impl RumpApp {
             .set_window_size(&self.ui_state_path, size[0], size[1]);
     }
 
+    fn persist_visibility(&mut self) {
+        self.ui_state.set_visibility(
+            &self.ui_state_path,
+            self.show_controls,
+            self.show_playlist,
+            self.show_viz,
+            self.show_eq,
+            self.show_lyrics,
+        );
+    }
+
     fn reset_search_tree(&mut self) {
         self.search_generation = self.search_generation.wrapping_add(1);
         self.search_tree_expanded.clear();
@@ -756,10 +1195,18 @@ impl RumpApp {
                 }
             }
             SearchAction::PlayArtist(id) => {
-                send_cmd(&self.command_tx, "artist", json!({ "id": id }));
+                send_cmd(
+                    &self.command_tx,
+                    "artist",
+                    json!({ "id": id, "replace_queue": false }),
+                );
             }
             SearchAction::PlayAlbum(id) => {
-                send_cmd(&self.command_tx, "album", json!({ "id": id }));
+                send_cmd(
+                    &self.command_tx,
+                    "album",
+                    json!({ "id": id, "replace_queue": false }),
+                );
             }
             SearchAction::PlayTracks {
                 tracks,
@@ -769,7 +1216,12 @@ impl RumpApp {
                 send_cmd(
                     &self.command_tx,
                     "play_tracks",
-                    json!({ "tracks": tracks, "start": start, "source": source }),
+                    json!({
+                        "tracks": tracks,
+                        "start": start,
+                        "source": source,
+                        "replace_queue": false
+                    }),
                 );
             }
         }
@@ -829,6 +1281,13 @@ impl RumpApp {
                     ui.menu_button(egui::RichText::new("Keys").size(10.0), |ui| {
                         self.hotkeys_help_ui(ui)
                     });
+                    let visibility_before = (
+                        self.show_controls,
+                        self.show_playlist,
+                        self.show_viz,
+                        self.show_eq,
+                        self.show_lyrics,
+                    );
                     let toggle = |ui: &mut egui::Ui, on: &mut bool, label: &str, tip: &str| {
                         let button = egui::Button::new(egui::RichText::new(label).size(10.0))
                             .selected(*on)
@@ -837,6 +1296,24 @@ impl RumpApp {
                             *on = !*on;
                         }
                     };
+                    let lyrics_before = self.show_lyrics;
+                    toggle(
+                        ui,
+                        &mut self.show_lyrics,
+                        "Lyrics",
+                        "Show/hide lyrics in visualizer",
+                    );
+                    if self.show_lyrics != lyrics_before {
+                        if self.show_lyrics {
+                            self.show_viz = true;
+                            self.ensure_lyrics();
+                        } else {
+                            self.lyrics_parsed = ParsedLyrics::default();
+                            self.lyrics_track_id = None;
+                            self.lyrics_pending = None;
+                            self.lyrics_anim = LyricsAnimation::default();
+                        }
+                    }
                     toggle(ui, &mut self.show_viz, "Viz", "Show/hide visualizer");
                     toggle(
                         ui,
@@ -844,17 +1321,23 @@ impl RumpApp {
                         "Playlist",
                         "Show/hide playlist",
                     );
-                    let eq_before = self.show_eq;
                     toggle(ui, &mut self.show_eq, "EQ", "Show/hide equalizer");
-                    if self.show_eq != eq_before {
-                        self.ui_state.set_show_eq(&self.ui_state_path, self.show_eq);
-                    }
                     toggle(
                         ui,
                         &mut self.show_controls,
                         "Controls",
                         "Show/hide playback controls",
                     );
+                    let visibility_after = (
+                        self.show_controls,
+                        self.show_playlist,
+                        self.show_viz,
+                        self.show_eq,
+                        self.show_lyrics,
+                    );
+                    if visibility_before != visibility_after {
+                        self.persist_visibility();
+                    }
                 });
             });
         });
@@ -948,18 +1431,21 @@ impl RumpApp {
                 widget_frame(ui, "RUMP PLAYER", Some(led), |ui| self.controls_ui(ui));
             if hide {
                 self.show_controls = false;
+                self.persist_visibility();
             }
         }
         if self.show_playlist {
             let (_, hide, _) = widget_frame(ui, "PLAYLIST", None, |ui| self.playlist_ui(ui));
             if hide {
                 self.show_playlist = false;
+                self.persist_visibility();
             }
         }
         if self.show_viz {
             let (_, hide, _) = widget_frame(ui, "VISUALIZER", None, |ui| self.viz_ui(ui));
             if hide {
                 self.show_viz = false;
+                self.persist_visibility();
             }
         }
         if self.show_eq {
@@ -973,7 +1459,7 @@ impl RumpApp {
             });
             if hide {
                 self.show_eq = false;
-                self.ui_state.set_show_eq(&self.ui_state_path, false);
+                self.persist_visibility();
             }
         }
     }
@@ -1372,6 +1858,7 @@ impl RumpApp {
 
     fn yandex_service_ui(&mut self, ui: &mut egui::Ui) {
         let configured = self.snapshot.yandex_configured;
+        let login_pending = self.snapshot.yandex_login_pending;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if configured {
@@ -1386,15 +1873,40 @@ impl RumpApp {
                         .size(10.0)
                         .color(OK_COLOR),
                 );
+            } else if login_pending {
+                if ui
+                    .add(egui::Button::new(egui::RichText::new("Cancel").size(10.0)).small())
+                    .on_hover_text("Cancel the browser sign-in")
+                    .clicked()
+                {
+                    send_cmd(&self.command_tx, "auth_login_cancel", json!({}));
+                }
+                ui.label(
+                    egui::RichText::new("Waiting for browser sign-in...")
+                        .size(10.0)
+                        .color(MUTED_COLOR),
+                );
             } else {
                 let login_clicked = ui
                     .add(egui::Button::new(egui::RichText::new("Login").size(10.0)).small())
-                    .on_hover_text("Opens Yandex login, then paste the redirect link or token")
+                    .on_hover_text(
+                        "Opens a browser window for Yandex sign-in and connects automatically",
+                    )
+                    .clicked();
+                let paste_clicked = ui
+                    .add(egui::Button::new(egui::RichText::new("Paste").size(10.0)).small())
+                    .on_hover_text("Manually paste a redirect link or token")
                     .clicked();
                 if login_clicked {
-                    self.login_prompt = true;
-                    self.open_login_page();
-                } else {
+                    self.login_prompt = false;
+                    send_cmd(&self.command_tx, "auth_login_start", json!({}));
+                    self.add_notice(
+                        MessageLevel::Info,
+                        "Opening Yandex sign-in in a browser window...",
+                    );
+                } else if paste_clicked {
+                    self.login_prompt = !self.login_prompt;
+                } else if !self.login_prompt {
                     ui.label(
                         egui::RichText::new("YM not connected")
                             .size(10.0)
@@ -1403,7 +1915,7 @@ impl RumpApp {
                 }
             }
         });
-        if !configured && self.login_prompt {
+        if !configured && !login_pending && self.login_prompt {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
@@ -1442,6 +1954,7 @@ impl RumpApp {
     fn yandex_playlist_picker_ui(&mut self, ui: &mut egui::Ui, configured: bool) {
         let title = self.yandex_playlist_title();
         let playlists = self.playlists.clone();
+        let recent_waves = self.ui_state.recent_waves.clone();
         let selected = self.selected_playlist.clone();
         let source = self.snapshot.source.clone();
         let loading = self.playlists_rx.is_some();
@@ -1500,12 +2013,45 @@ impl RumpApp {
                             }
                         }
 
+                        let matching_waves: Vec<&RecentWave> = recent_waves
+                            .iter()
+                            .filter(|wave| playlist_matches(&wave.label, &query))
+                            .collect();
+                        let waves_shown = !matching_waves.is_empty();
+                        if waves_shown {
+                            if primary_shown {
+                                ui.separator();
+                            }
+                            ui.label(egui::RichText::new("Recent waves").weak().size(9.5));
+                            for wave in matching_waves {
+                                let selected_wave = matches!(
+                                    selected.as_ref(),
+                                    Some(SelectedPlaylist::Wave { track_id, .. })
+                                        if track_id == &wave.track_id
+                                ) || (source.as_deref() == Some("wave")
+                                    && title == wave.label);
+                                if ui
+                                    .selectable_label(
+                                        selected_wave,
+                                        egui::RichText::new(truncate(&wave.label, 34)).size(10.5),
+                                    )
+                                    .clicked()
+                                {
+                                    pick = Some(SelectedPlaylist::Wave {
+                                        track_id: wave.track_id.clone(),
+                                        label: wave.label.clone(),
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        }
+
                         let matching: Vec<&PlaylistSummary> = playlists
                             .iter()
                             .filter(|playlist| playlist_matches(&playlist.title, &query))
                             .collect();
                         if !matching.is_empty() {
-                            if primary_shown {
+                            if primary_shown || waves_shown {
                                 ui.separator();
                             }
                             for playlist in matching {
@@ -1534,7 +2080,7 @@ impl RumpApp {
                                 }
                             }
                         } else if loading && playlists.is_empty() {
-                            if primary_shown {
+                            if primary_shown || waves_shown {
                                 ui.separator();
                             }
                             ui.label(
@@ -1542,12 +2088,12 @@ impl RumpApp {
                                     .weak()
                                     .size(10.0),
                             );
-                        } else if playlists.is_empty() && query.is_empty() {
+                        } else if playlists.is_empty() && query.is_empty() && !waves_shown {
                             if primary_shown {
                                 ui.separator();
                             }
                             ui.label(egui::RichText::new("No user playlists").weak().size(10.0));
-                        } else if !primary_shown {
+                        } else if !primary_shown && !waves_shown {
                             ui.label(
                                 egui::RichText::new("No matching playlists")
                                     .weak()
@@ -1604,28 +2150,42 @@ impl RumpApp {
 
     fn queue_tab(&mut self, ui: &mut egui::Ui) {
         let service = self.service;
-        let entries: Vec<(usize, &Track)> = self
-            .queue
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, track)| track_matches_service(track, service))
-            .collect();
-        if entries.is_empty() {
-            ui.label(
-                egui::RichText::new("Queue is empty for this service.")
-                    .weak()
-                    .size(10.5),
-            );
-            return;
-        }
-        let tx = self.command_tx.clone();
-        let current = self.snapshot.queue_index.or(self.queue.current_index);
-        let len = entries.len();
-        egui::ScrollArea::vertical()
-            .max_height(ui.available_height())
-            .auto_shrink([false, false])
-            .show_rows(ui, 21.0, len, |ui, range| {
+        {
+            let entries: Vec<(usize, &Track)> = self
+                .queue
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, track)| track_matches_service(track, service))
+                .collect();
+            if entries.is_empty() {
+                self.queue_follow_track = None;
+                self.queue_scroll_target = None;
+                ui.label(
+                    egui::RichText::new("Queue is empty for this service.")
+                        .weak()
+                        .size(10.5),
+                );
+                return;
+            }
+            let tx = self.command_tx.clone();
+            let current = self.snapshot.queue_index.or(self.queue.current_index);
+            let current_track_id = current
+                .and_then(|idx| self.queue.tracks.get(idx))
+                .map(|track| track.id.clone());
+            let current_pos =
+                current.and_then(|idx| entries.iter().position(|(index, _)| *index == idx));
+            let current_changed = current_track_id != self.queue_follow_track;
+            self.queue_follow_track = current_track_id;
+            let len = entries.len();
+            let row_step = QUEUE_ROW_HEIGHT + ui.spacing().item_spacing.y;
+            let mut scroll = egui::ScrollArea::vertical()
+                .max_height(ui.available_height())
+                .auto_shrink([false, false]);
+            if let Some(offset) = self.queue_scroll_target.take() {
+                scroll = scroll.vertical_scroll_offset(offset);
+            }
+            let output = scroll.show_rows(ui, QUEUE_ROW_HEIGHT, len, |ui, range| {
                 for pos in range {
                     let Some(&(index, track)) = entries.get(pos) else {
                         continue;
@@ -1649,17 +2209,16 @@ impl RumpApp {
                             egui::RichText::new(text).size(10.5)
                         };
                         let text_rich = rich.atom_grow(true).atom_align(egui::Align2::LEFT_CENTER);
-                        if ui
-                            .add(
-                                egui::Button::new(text_rich)
-                                    .min_size(egui::vec2(width, 18.0))
-                                    .selected(is_current)
-                                    .small(),
-                            )
-                            .clicked()
-                        {
+                        let row = ui.add(
+                            egui::Button::new(text_rich)
+                                .min_size(egui::vec2(width, 18.0))
+                                .selected(is_current)
+                                .small(),
+                        );
+                        if song_row_clicked(ui.ctx(), &row) {
                             send_cmd(&tx, "queue_play", json!({ "index": index }));
                         }
+                        request_song_context_menu(ui, &row, track);
                         if ui
                             .add(
                                 IconButton::new(Icon::Close, egui::vec2(18.0, 18.0))
@@ -1672,6 +2231,21 @@ impl RumpApp {
                     });
                 }
             });
+            if current_changed
+                && let Some(pos) = current_pos
+                && let Some(target) = queue_follow_scroll_offset(
+                    pos,
+                    row_step,
+                    QUEUE_ROW_HEIGHT,
+                    output.state.clamped_offset().y,
+                    output.inner_rect.height(),
+                    output.content_size.y,
+                )
+            {
+                self.queue_scroll_target = Some(target);
+                ui.ctx().request_repaint();
+            }
+        }
     }
 
     fn search_tab(&mut self, ui: &mut egui::Ui) {
@@ -1800,13 +2374,16 @@ impl RumpApp {
                     |ui, actions| {
                         for (index, track) in response.tracks.iter().enumerate() {
                             let label = track_display(track);
-                            if tree_song_row(ui, 1, &label) {
+                            let selected = is_current_track(self.snapshot.track.as_ref(), track);
+                            let row = tree_song_row(ui, 1, &label, selected);
+                            if song_row_clicked(ui.ctx(), &row) {
                                 actions.push(SearchAction::PlayTracks {
                                     tracks: response.tracks.clone(),
                                     start: index,
                                     source: "search",
                                 });
                             }
+                            request_song_context_menu(ui, &row, track);
                         }
                     },
                 );
@@ -1839,13 +2416,16 @@ impl RumpApp {
             actions,
             |ui, actions| {
                 for (index, track) in response.local.iter().enumerate() {
-                    if tree_song_row(ui, 1, &track.title) {
+                    let selected = is_current_track(self.snapshot.track.as_ref(), track);
+                    let row = tree_song_row(ui, 1, &track.title, selected);
+                    if song_row_clicked(ui.ctx(), &row) {
                         actions.push(SearchAction::PlayTracks {
                             tracks: response.local.clone(),
                             start: index,
                             source: "local",
                         });
                     }
+                    request_song_context_menu(ui, &row, track);
                 }
             },
         );
@@ -1952,13 +2532,16 @@ impl RumpApp {
                 } else {
                     for (index, track) in tracks.iter().enumerate() {
                         let label = track_display(track);
-                        if tree_song_row(ui, depth + 1, &label) {
+                        let selected = is_current_track(self.snapshot.track.as_ref(), track);
+                        let row = tree_song_row(ui, depth + 1, &label, selected);
+                        if song_row_clicked(ui.ctx(), &row) {
                             actions.push(SearchAction::PlayTracks {
                                 tracks: tracks.clone(),
                                 start: index,
                                 source: "search",
                             });
                         }
+                        request_song_context_menu(ui, &row, track);
                     }
                 }
             }
@@ -1967,50 +2550,63 @@ impl RumpApp {
 
     fn history_tab(&mut self, ui: &mut egui::Ui) {
         let service = self.service;
-        let entries: Vec<&HistoryEntry> = self
-            .history
-            .iter()
-            .filter(|entry| track_matches_service(&entry.track, service))
-            .collect();
-        if entries.is_empty() {
-            ui.label(
-                egui::RichText::new("No play history for this service.")
-                    .weak()
-                    .size(10.5),
-            );
-            return;
-        }
-        let tx = self.command_tx.clone();
-        let len = entries.len();
-        egui::ScrollArea::vertical()
-            .max_height(ui.available_height())
-            .auto_shrink([false, false])
-            .show_rows(ui, 20.0, len, |ui, range| {
-                for pos in range {
-                    let Some(entry) = entries.get(pos).copied() else {
-                        continue;
-                    };
-                    let label = format!(
-                        "{} - {}",
-                        truncate(&entry.track.artist_line(), 20),
-                        truncate(&entry.track.title, 30)
-                    );
-                    if ui
-                        .add(
-                            egui::Button::new(egui::RichText::new(label).size(10.5))
-                                .selected(false)
-                                .small(),
-                        )
-                        .clicked()
-                    {
-                        send_cmd(
-                            &tx,
-                            "play_tracks",
-                            json!({ "tracks": [entry.track], "start": 0, "source": "history" }),
+        let current_track = self.snapshot.track.clone();
+        {
+            let entries: Vec<&HistoryEntry> = self
+                .history
+                .iter()
+                .filter(|entry| track_matches_service(&entry.track, service))
+                .collect();
+            if entries.is_empty() {
+                ui.label(
+                    egui::RichText::new("No play history for this service.")
+                        .weak()
+                        .size(10.5),
+                );
+                return;
+            }
+            let tx = self.command_tx.clone();
+            let tracks: Vec<Track> = entries.iter().map(|entry| entry.track.clone()).collect();
+            let len = entries.len();
+            egui::ScrollArea::vertical()
+                .max_height(ui.available_height())
+                .auto_shrink([false, false])
+                .show_rows(ui, 20.0, len, |ui, range| {
+                    for pos in range {
+                        let Some(entry) = entries.get(pos).copied() else {
+                            continue;
+                        };
+                        let is_current = is_current_track(current_track.as_ref(), &entry.track);
+                        let label = format!(
+                            "{} - {}",
+                            truncate(&entry.track.artist_line(), 20),
+                            truncate(&entry.track.title, 30)
                         );
+                        let rich = if is_current {
+                            egui::RichText::new(label)
+                                .size(10.5)
+                                .strong()
+                                .color(ROW_SELECTED_TEXT)
+                        } else {
+                            egui::RichText::new(label).size(10.5)
+                        };
+                        let row = ui.add(egui::Button::new(rich).selected(is_current).small());
+                        if song_row_clicked(ui.ctx(), &row) {
+                            send_cmd(
+                                &tx,
+                                "play_tracks",
+                                json!({
+                                    "tracks": &tracks,
+                                    "start": pos,
+                                    "source": "history",
+                                    "replace_queue": false
+                                }),
+                            );
+                        }
+                        request_song_context_menu(ui, &row, &entry.track);
                     }
-                }
-            });
+                });
+        }
     }
 
     fn viz_content_height(&self) -> f32 {
@@ -2018,6 +2614,24 @@ impl RumpApp {
             self.viz_height.min(VIZ_HEIGHT_WITH_EQ)
         } else {
             self.viz_height
+        }
+    }
+
+    fn effective_position_ms(&self) -> u64 {
+        let base = self.snapshot.position_ms;
+        if self.snapshot.status != PlaybackStatus::Playing {
+            return base;
+        }
+        let elapsed = self
+            .state_updated_at
+            .elapsed()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        let position = base.saturating_add(elapsed);
+        if self.snapshot.duration_ms > 0 {
+            position.min(self.snapshot.duration_ms)
+        } else {
+            position
         }
     }
 
@@ -2089,6 +2703,25 @@ impl RumpApp {
             egui::FontId::monospace(10.0),
             Color32::from_rgba_unmultiplied(200, 210, 230, 150),
         );
+        let show_lyrics =
+            self.show_lyrics
+                && self.snapshot.track.as_ref().is_some_and(|track| {
+                    self.lyrics_track_id.as_deref() == Some(track.id.as_str())
+                });
+        if show_lyrics {
+            let position_ms = self.effective_position_ms();
+            paint_lyrics_overlay(
+                ui,
+                &painter,
+                inner,
+                &self.lyrics_parsed,
+                position_ms,
+                &mut self.lyrics_anim,
+            );
+            if self.lyrics_anim.transition.is_some() {
+                ui.ctx().request_repaint();
+            }
+        }
     }
 }
 
@@ -2096,6 +2729,452 @@ fn track_matches_service(track: &Track, service: Service) -> bool {
     match service {
         Service::Local => matches!(track.source, TrackSource::Local { .. }),
         Service::Yandex => matches!(track.source, TrackSource::Yandex { .. }),
+    }
+}
+
+/// Splits LRC/plain lyrics into timed rows (multiple timestamps per line expanded).
+fn parse_lyrics(text: &str) -> ParsedLyrics {
+    let text = text.trim_start_matches('\u{feff}');
+    let mut timed = Vec::new();
+    let mut plain = Vec::new();
+    for raw in text.lines() {
+        let mut rest = raw.trim();
+        let mut timestamps = Vec::new();
+        while rest.starts_with('[') {
+            let Some(end) = rest.find(']') else {
+                break;
+            };
+            let content = &rest[1..end];
+            if let Some(time_ms) = parse_lrc_timestamp(content) {
+                timestamps.push(time_ms);
+                rest = rest[end + 1..].trim_start();
+            } else if is_lyrics_metadata_tag(content) {
+                rest = rest[end + 1..].trim_start();
+            } else {
+                break;
+            }
+        }
+        let line = rest.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if timestamps.is_empty() {
+            plain.push(line.to_string());
+        } else {
+            for time_ms in timestamps {
+                timed.push(LyricLine {
+                    time_ms,
+                    text: line.to_string(),
+                });
+            }
+        }
+    }
+    if !timed.is_empty() {
+        timed.sort_by_key(|line| line.time_ms);
+        return ParsedLyrics {
+            timed: true,
+            lines: timed,
+        };
+    }
+    ParsedLyrics {
+        timed: false,
+        lines: plain
+            .into_iter()
+            .map(|text| LyricLine { time_ms: 0, text })
+            .collect(),
+    }
+}
+
+fn parse_lrc_timestamp(content: &str) -> Option<u64> {
+    let parts: Vec<&str> = content.trim().split(':').collect();
+    let (hours, minutes, seconds_part) = match parts.as_slice() {
+        [minutes, seconds] => (0u64, minutes.parse::<u64>().ok()?, *seconds),
+        [hours, minutes, seconds] => (
+            hours.parse::<u64>().ok()?,
+            minutes.parse::<u64>().ok()?,
+            *seconds,
+        ),
+        _ => return None,
+    };
+    let (seconds_part, fraction) = seconds_part
+        .split_once('.')
+        .or_else(|| seconds_part.split_once(','))
+        .unwrap_or((seconds_part, ""));
+    let seconds = seconds_part.parse::<u64>().ok()?;
+    let millis = match fraction.len() {
+        0 => 0,
+        1 => fraction.parse::<u64>().ok()? * 100,
+        2 => fraction.parse::<u64>().ok()? * 10,
+        _ => fraction.get(..3)?.parse::<u64>().ok()?,
+    };
+    Some(hours * 3_600_000 + minutes * 60_000 + seconds * 1000 + millis)
+}
+
+fn is_lyrics_metadata_tag(content: &str) -> bool {
+    let lower = content.trim().to_ascii_lowercase();
+    let Some((key, _)) = lower.split_once(':') else {
+        return false;
+    };
+    matches!(
+        key.trim(),
+        "ar" | "al" | "ti" | "by" | "offset" | "re" | "ve" | "length" | "au" | "lyricist"
+    )
+}
+
+fn lyric_line_index(lines: &[LyricLine], position_ms: u64) -> Option<usize> {
+    if lines.is_empty() {
+        return None;
+    }
+    let next = lines.partition_point(|line| line.time_ms <= position_ms);
+    Some(next.saturating_sub(1))
+}
+
+/// Offset that keeps the followed queue row visible with the smallest scroll
+/// step, or `None` when the row is already fully inside the viewport.
+fn queue_follow_scroll_offset(
+    row: usize,
+    row_step: f32,
+    row_height: f32,
+    offset_y: f32,
+    viewport_height: f32,
+    content_height: f32,
+) -> Option<f32> {
+    if row_step <= 0.0 || viewport_height <= 0.0 {
+        return None;
+    }
+    let row_top = row as f32 * row_step;
+    let row_bottom = row_top + row_height;
+    let target = if row_bottom > offset_y + viewport_height + 0.5 {
+        row_bottom - viewport_height
+    } else if row_top < offset_y - 0.5 {
+        row_top
+    } else {
+        return None;
+    };
+    let max_offset = (content_height - viewport_height).max(0.0);
+    let target = target.clamp(0.0, max_offset);
+    ((target - offset_y).abs() > 0.5).then_some(target)
+}
+
+fn paint_lyrics_panel(clip: &egui::Painter, panel: egui::Rect) {
+    for (expand, radius, alpha) in [(6.0, 11.0, 6u8), (4.0, 9.0, 10), (2.0, 7.0, 16)] {
+        clip.rect_filled(
+            panel.expand(expand),
+            radius,
+            Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+        );
+    }
+    clip.rect_filled(
+        panel,
+        5.0,
+        Color32::from_rgba_unmultiplied(250, 251, 255, 205),
+    );
+    clip.rect_stroke(
+        panel,
+        5.0,
+        egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 175)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Draws the lyrics panel over the visualizer: timed lyrics show the current
+/// line plus the next one on a frosted backdrop.
+fn paint_lyrics_overlay(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    inner: egui::Rect,
+    parsed: &ParsedLyrics,
+    position_ms: u64,
+    anim: &mut LyricsAnimation,
+) {
+    if inner.width() < 24.0 || inner.height() < 16.0 || parsed.lines.is_empty() {
+        return;
+    }
+    if parsed.timed {
+        paint_timed_lyrics(painter, inner, parsed, position_ms, anim);
+        return;
+    }
+    let text = parsed
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    paint_plain_lyrics(ui, painter, inner, &text);
+}
+
+fn lyric_color(alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(18, 22, 28, alpha)
+}
+
+/// Largest font size for a lyric line, driven by its length: short lines grow
+/// toward `max_size`, long lines shrink so they stay on one line.
+fn lyric_font_size(text: &str, available_width: f32, max_size: f32, min_size: f32) -> f32 {
+    let min_size = min_size.min(max_size);
+    let chars = text.chars().count().max(1) as f32;
+    let by_length = max_size - (chars - 1.0) * 0.32;
+    let by_width = available_width / (chars * 0.52);
+    by_length.min(by_width).clamp(min_size, max_size)
+}
+
+fn lyric_bold_offset(font_size: f32) -> f32 {
+    (font_size * 0.045).clamp(0.4, 0.9)
+}
+
+/// Paints a lyric galley twice with a small offset to thicken the strokes
+/// (egui ships without a bold proportional face).
+fn paint_lyric_galley(
+    painter: &egui::Painter,
+    top_left: egui::Pos2,
+    galley: &Arc<egui::Galley>,
+    color: Color32,
+    font_size: f32,
+) {
+    let delta = egui::vec2(lyric_bold_offset(font_size) * 0.5, 0.0);
+    painter.galley(top_left - delta, galley.clone(), color);
+    painter.galley(top_left + delta, galley.clone(), color);
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    1.0 - inv * inv * inv
+}
+
+fn lerp_f32(from: f32, to: f32, t: f32) -> f32 {
+    from + (to - from) * t
+}
+
+fn paint_timed_lyrics(
+    painter: &egui::Painter,
+    inner: egui::Rect,
+    parsed: &ParsedLyrics,
+    position_ms: u64,
+    anim: &mut LyricsAnimation,
+) {
+    let Some(index) = lyric_line_index(&parsed.lines, position_ms) else {
+        anim.last_index = None;
+        anim.transition = None;
+        return;
+    };
+    if anim.last_index != Some(index) {
+        if let Some(last) = anim.last_index
+            && index == last + 1
+        {
+            anim.transition = Some(LyricsTransition {
+                from: last,
+                to: index,
+                started_at: Instant::now(),
+            });
+        } else {
+            anim.transition = None;
+        }
+        anim.last_index = Some(index);
+    }
+    let now = Instant::now();
+    let active = anim.transition.clone();
+    let transition = active.and_then(|tr| {
+        if tr.to != index || tr.from >= index {
+            anim.transition = None;
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(tr.started_at);
+        if elapsed >= LYRICS_SCROLL_DURATION {
+            anim.transition = None;
+            None
+        } else {
+            Some((
+                tr.from,
+                elapsed.as_secs_f32() / LYRICS_SCROLL_DURATION.as_secs_f32(),
+            ))
+        }
+    });
+    let current_text = &parsed.lines[index].text;
+    let next_line = parsed.lines.get(index + 1);
+    let row_gap = 3.0_f32;
+    let padding = egui::vec2(10.0, 5.0);
+    let max_size = inner.size() - egui::vec2(4.0, 4.0);
+    let content_max = egui::vec2(
+        (max_size.x - padding.x * 2.0).max(24.0),
+        (max_size.y - padding.y * 2.0).max(18.0),
+    );
+    let lines_in_panel = if next_line.is_some() {
+        1.0 + LYRICS_NEXT_FONT_RATIO
+    } else {
+        1.0
+    };
+    let height_cap = ((content_max.y - if next_line.is_some() { row_gap } else { 0.0 })
+        / (LYRICS_LINE_HEIGHT_EM * lines_in_panel))
+        .max(6.0);
+    let current_max = LYRICS_FONT_MAX.min(height_cap);
+    let current_font = lyric_font_size(current_text, content_max.x, current_max, LYRICS_FONT_MIN);
+    let next_font = next_line.map(|line| {
+        let desired = (current_font * LYRICS_NEXT_FONT_RATIO).max(LYRICS_NEXT_FONT_MIN);
+        lyric_font_size(&line.text, content_max.x, desired, LYRICS_NEXT_FONT_MIN)
+    });
+    let wrap_width = content_max.x;
+    let current_color = lyric_color(255);
+    let next_color = lyric_color(155);
+    let layout_line = |text: &str, size: f32, color: Color32| {
+        let job = egui::text::LayoutJob::simple(
+            text.to_string(),
+            egui::FontId::proportional(size),
+            color,
+            wrap_width,
+        );
+        painter.layout_job(job)
+    };
+    let current_galley = layout_line(current_text, current_font, current_color);
+    let next_galley = next_line
+        .zip(next_font)
+        .map(|(line, font)| layout_line(&line.text, font, next_color));
+    let current_size = current_galley.size();
+    let next_size = next_galley.as_ref().map(|galley| galley.size());
+    let animated = transition
+        .zip(transition.and_then(|(from, _)| parsed.lines.get(from)))
+        .map(|((_, raw), prev_line)| {
+            let progress = ease_out_cubic(raw);
+            let prev_color = lyric_color((255.0 * (1.0 - progress)).round() as u8);
+            let prev_font =
+                lyric_font_size(&prev_line.text, content_max.x, current_max, LYRICS_FONT_MIN);
+            let prev_galley = layout_line(&prev_line.text, prev_font, prev_color);
+            (progress, prev_galley, prev_font)
+        });
+    let end_width = current_size.x.max(next_size.map_or(0.0, |size| size.x));
+    let end_height = current_size.y + next_size.map_or(0.0, |size| row_gap + size.y);
+    let (content_width, content_height) = match &animated {
+        Some((progress, prev_galley, _)) => {
+            let prev_size = prev_galley.size();
+            let start_width = prev_size.x.max(current_size.x);
+            let start_height = prev_size.y + row_gap + current_size.y;
+            (
+                lerp_f32(start_width, end_width, *progress),
+                lerp_f32(start_height, end_height, *progress),
+            )
+        }
+        None => (end_width, end_height),
+    };
+    let panel_size = egui::vec2(
+        (content_width + padding.x * 2.0).min(max_size.x).max(24.0),
+        (content_height + padding.y * 2.0).min(max_size.y).max(18.0),
+    );
+    let panel = egui::Rect::from_min_size(
+        egui::pos2(inner.center().x - panel_size.x / 2.0, inner.top() + 2.0),
+        panel_size,
+    );
+    let clip = painter.with_clip_rect(inner);
+    paint_lyrics_panel(&clip, panel);
+    let content_rect = panel.shrink2(padding);
+    let text_clip = painter.with_clip_rect(inner.intersect(content_rect));
+    let center_x = content_rect.center().x;
+    let top_y = content_rect.top();
+    if let Some((progress, prev_galley, prev_font)) = animated {
+        let prev_size = prev_galley.size();
+        let delta = prev_size.y + row_gap;
+        let prev_color = lyric_color((255.0 * (1.0 - progress)).round() as u8);
+        let incoming_color = lyric_color((155.0 + 100.0 * progress).round() as u8);
+        let incoming_galley = layout_line(current_text, current_font, incoming_color);
+        let incoming_y = top_y + (1.0 - progress) * delta;
+        paint_lyric_galley(
+            &text_clip,
+            egui::pos2(center_x - prev_size.x / 2.0, top_y - progress * delta),
+            &prev_galley,
+            prev_color,
+            prev_font,
+        );
+        paint_lyric_galley(
+            &text_clip,
+            egui::pos2(center_x - current_size.x / 2.0, incoming_y),
+            &incoming_galley,
+            incoming_color,
+            current_font,
+        );
+        if let (Some(next_line), Some(next_font), Some(next_size)) =
+            (next_line, next_font, next_size)
+        {
+            let next_anim_color = lyric_color((155.0 * progress).round() as u8);
+            let entering = layout_line(&next_line.text, next_font, next_anim_color);
+            let entering_y = incoming_y + current_size.y + row_gap;
+            paint_lyric_galley(
+                &text_clip,
+                egui::pos2(center_x - next_size.x / 2.0, entering_y),
+                &entering,
+                next_anim_color,
+                next_font,
+            );
+        }
+        return;
+    }
+    let current_x = center_x - current_size.x / 2.0;
+    paint_lyric_galley(
+        &text_clip,
+        egui::pos2(current_x, top_y),
+        &current_galley,
+        current_color,
+        current_font,
+    );
+    if let Some(next_galley) = next_galley
+        && top_y + current_size.y + row_gap < content_rect.bottom()
+    {
+        let next_x = center_x - next_size.map_or(0.0, |size| size.x) / 2.0;
+        paint_lyric_galley(
+            &text_clip,
+            egui::pos2(next_x, top_y + current_size.y + row_gap),
+            &next_galley,
+            next_color,
+            next_font.unwrap_or(current_font),
+        );
+    }
+}
+
+fn paint_plain_lyrics(ui: &mut egui::Ui, painter: &egui::Painter, inner: egui::Rect, text: &str) {
+    let text_color = Color32::from_rgb(18, 22, 28);
+    let padding = egui::vec2(10.0, 5.0);
+    let max_size = inner.size() - egui::vec2(4.0, 4.0);
+    let wrap_width = (max_size.x - padding.x * 2.0).max(24.0);
+    let longest = text
+        .lines()
+        .max_by_key(|line| line.chars().count())
+        .unwrap_or(text);
+    let font_size = lyric_font_size(longest, wrap_width, LYRICS_FONT_MAX, LYRICS_FONT_MIN);
+    let font = egui::FontId::proportional(font_size);
+    let job = egui::text::LayoutJob::simple(text.to_string(), font, text_color, wrap_width);
+    let galley = painter.layout_job(job);
+    let galley_size = galley.size();
+    let desired = galley_size + padding * 2.0;
+    let panel_size = egui::vec2(
+        desired.x.min(max_size.x).max(24.0),
+        desired.y.min(max_size.y).max(18.0),
+    );
+    let panel = egui::Rect::from_min_size(
+        egui::pos2(inner.center().x - panel_size.x / 2.0, inner.top() + 2.0),
+        panel_size,
+    );
+    let clip = painter.with_clip_rect(inner);
+    paint_lyrics_panel(&clip, panel);
+    let inner_rect = panel.shrink2(padding);
+    if galley_size.y <= inner_rect.height() + 0.5 && galley_size.x <= inner_rect.width() + 0.5 {
+        let pos = egui::pos2(
+            inner_rect.center().x - galley_size.x / 2.0,
+            inner_rect.top(),
+        );
+        paint_lyric_galley(&clip, pos, &galley, text_color, font_size);
+    } else {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+            ui.set_clip_rect(inner_rect);
+            egui::ScrollArea::vertical()
+                .id_salt("viz_lyrics_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let row_width = ui.available_width();
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(row_width, galley_size.y),
+                        egui::Sense::hover(),
+                    );
+                    let pos = egui::pos2(rect.center().x - galley_size.x / 2.0, rect.top());
+                    paint_lyric_galley(ui.painter(), pos, &galley, text_color, font_size);
+                });
+        });
     }
 }
 
@@ -2218,18 +3297,27 @@ impl eframe::App for RumpApp {
                     self.widgets_ui(ui);
                 });
             });
+        self.add_to_playlist_window(&ctx);
+        if let Some((action, track)) = song_context_menu_ui(&ctx) {
+            match action {
+                SongContextMenuAction::AddToPlaylist => self.open_add_to_playlist(&track),
+                SongContextMenuAction::Wave => self.start_wave_by_track(&track),
+            }
+        }
         self.track_window_size(&ctx);
         ctx.request_repaint_after(Duration::from_millis(60));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_window_size();
+        self.persist_visibility();
     }
 }
 
 impl Drop for RumpApp {
     fn drop(&mut self) {
         self.flush_window_size();
+        self.persist_visibility();
         // Explicitly drop the spawned daemon first so it shuts down before the rest of the UI.
         self.spawned_daemon.take();
     }
@@ -2262,6 +3350,186 @@ fn track_display(track: &Track) -> String {
     } else {
         format!("{} — {}", track.title, track.artist_line())
     }
+}
+
+fn is_current_track(current: Option<&Track>, track: &Track) -> bool {
+    current.is_some_and(|current| current.id == track.id)
+}
+
+fn track_yandex_id(track: &Track) -> Option<&str> {
+    match &track.source {
+        TrackSource::Yandex { track_id } => Some(track_id.as_str()),
+        _ => None,
+    }
+}
+
+fn wave_by_song_label(track: &Track) -> String {
+    let artist = track.artist_line();
+    if artist.is_empty() {
+        format!("Wave by the {}", track.title)
+    } else {
+        format!("Wave by the {} - {}", track.title, artist)
+    }
+}
+
+fn song_context_menu_id() -> egui::Id {
+    egui::Id::unique("rump_song_context_menu_state")
+}
+
+fn request_song_context_menu(ui: &egui::Ui, response: &egui::Response, track: &Track) {
+    if !response.secondary_clicked() {
+        return;
+    }
+    let pos = response
+        .interact_pointer_pos()
+        .or_else(|| ui.input(|i| i.pointer.hover_pos()))
+        .unwrap_or_else(|| response.rect.left_bottom());
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            song_context_menu_id(),
+            SongContextMenuState {
+                track: track.clone(),
+                pos,
+                item_rects: Vec::new(),
+            },
+        );
+    });
+}
+
+fn song_context_menu_blocks_pointer(ctx: &egui::Context) -> bool {
+    ctx.data(|data| {
+        data.get_temp::<SongContextMenuState>(song_context_menu_id())
+            .is_some()
+    })
+}
+
+fn song_row_clicked(ctx: &egui::Context, response: &egui::Response) -> bool {
+    response.clicked() && !song_context_menu_blocks_pointer(ctx)
+}
+
+/// Draws the app-owned song context menu. It is intentionally non-interactable
+/// so its items can be hit-tested manually while row clicks are suppressed
+/// until the dismissing click completes.
+fn song_context_menu_ui(ctx: &egui::Context) -> Option<(SongContextMenuAction, Track)> {
+    let mut state =
+        ctx.data(|data| data.get_temp::<SongContextMenuState>(song_context_menu_id()))?;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        ctx.data_mut(|data| data.remove::<SongContextMenuState>(song_context_menu_id()));
+        return None;
+    }
+
+    let enabled = track_yandex_id(&state.track).is_some();
+    let items = [
+        ("Add to the playlist", SongContextMenuAction::AddToPlaylist),
+        ("Wave by the song", SongContextMenuAction::Wave),
+    ];
+    let font = egui::FontId::proportional(10.5);
+    let item_height = 20.0_f32;
+    let item_pad_x = 8.0_f32;
+    let item_gap = 1.0_f32;
+    let panel_pad = egui::vec2(4.0, 4.0);
+    let text_width = items
+        .iter()
+        .map(|(label, _)| {
+            ctx.fonts_mut(|fonts| {
+                fonts
+                    .layout_no_wrap((*label).to_string(), font.clone(), Color32::WHITE)
+                    .rect
+                    .width()
+            })
+        })
+        .fold(0.0_f32, f32::max);
+    let item_width = text_width + item_pad_x * 2.0;
+    let panel_size = egui::vec2(
+        item_width + panel_pad.x * 2.0,
+        panel_pad.y * 2.0 + item_height * 2.0 + item_gap,
+    );
+
+    let screen = ctx.content_rect();
+    let mut pos = state.pos;
+    pos.x = pos
+        .x
+        .min(screen.right() - panel_size.x - 2.0)
+        .max(screen.left() + 2.0);
+    pos.y = pos
+        .y
+        .min(screen.bottom() - panel_size.y - 2.0)
+        .max(screen.top() + 2.0);
+
+    let pointer = ctx.pointer_latest_pos();
+    let hover_pos = ctx.pointer_hover_pos();
+    let primary_released = ctx.input(|i| i.pointer.primary_released());
+    let primary_clicked = ctx.input(|i| i.pointer.primary_clicked());
+    let secondary_clicked = ctx.input(|i| i.pointer.secondary_clicked());
+
+    let mut item_rects = Vec::with_capacity(items.len());
+    let mut clicked_action: Option<SongContextMenuAction> = None;
+    egui::Area::new(egui::Id::unique("rump_song_context_menu_area"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(pos)
+        .interactable(false)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(panel_size, egui::Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect, 3.0, CARD_FILL);
+            painter.rect_stroke(
+                rect,
+                3.0,
+                egui::Stroke::new(1.0, BEVEL_DARK),
+                egui::StrokeKind::Inside,
+            );
+            for (index, (label, action)) in items.iter().enumerate() {
+                let item_rect = egui::Rect::from_min_size(
+                    egui::pos2(
+                        rect.left() + panel_pad.x,
+                        rect.top() + panel_pad.y + index as f32 * (item_height + item_gap),
+                    ),
+                    egui::vec2(item_width, item_height),
+                );
+                item_rects.push(item_rect);
+                let hovered = enabled && hover_pos.is_some_and(|p| item_rect.contains(p));
+                if hovered {
+                    painter.rect_filled(item_rect, 2.0, BUTTON_HOVER);
+                }
+                let color = if !enabled {
+                    DISABLED_COLOR
+                } else if hovered {
+                    ROW_SELECTED_TEXT
+                } else {
+                    TEXT_COLOR
+                };
+                painter.text(
+                    egui::pos2(item_rect.left() + item_pad_x, item_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    *label,
+                    font.clone(),
+                    color,
+                );
+                if enabled && primary_clicked && pointer.is_some_and(|p| item_rect.contains(p)) {
+                    clicked_action = Some(*action);
+                }
+            }
+        });
+
+    let over_item = pointer.is_some_and(|p| item_rects.iter().any(|rect| rect.contains(p)));
+    if let Some(action) = clicked_action {
+        ctx.data_mut(|data| data.remove::<SongContextMenuState>(song_context_menu_id()));
+        return Some((action, state.track.clone()));
+    }
+    let close = if primary_released && !over_item {
+        true
+    } else if secondary_clicked && !state.item_rects.is_empty() && !over_item {
+        true
+    } else {
+        false
+    };
+    if close {
+        ctx.data_mut(|data| data.remove::<SongContextMenuState>(song_context_menu_id()));
+        return None;
+    }
+    state.item_rects = item_rects;
+    ctx.data_mut(|data| data.insert_temp(song_context_menu_id(), state));
+    None
 }
 
 fn tree_indent(ui: &mut egui::Ui, depth: usize) {
@@ -2297,29 +3565,27 @@ fn tree_label_button(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Res
     let width = (ui.available_width() - 2.0).max(40.0);
     let max_chars = ((width / 5.8).floor() as usize).max(6);
     let label = truncate(text, max_chars);
+    let mut rich = egui::RichText::new(label).size(10.5);
+    if selected {
+        rich = rich.strong().color(ROW_SELECTED_TEXT);
+    }
     ui.add(
-        egui::Button::new(
-            egui::RichText::new(label)
-                .size(10.5)
-                .atom_grow(true)
-                .atom_align(egui::Align2::LEFT_CENTER),
-        )
-        .min_size(egui::vec2(width, 17.0))
-        .selected(selected)
-        .small(),
+        egui::Button::new(rich.atom_grow(true).atom_align(egui::Align2::LEFT_CENTER))
+            .min_size(egui::vec2(width, 17.0))
+            .selected(selected)
+            .small(),
     )
 }
 
-fn tree_song_row(ui: &mut egui::Ui, depth: usize, label: &str) -> bool {
-    let mut clicked = false;
+fn tree_song_row(ui: &mut egui::Ui, depth: usize, label: &str, selected: bool) -> egui::Response {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(2.0, 1.0);
         tree_indent(ui, depth);
         ui.add_space(18.0);
         tree_icon(ui, Icon::Song, MUTED_COLOR);
-        clicked = tree_label_button(ui, label, false).clicked();
-    });
-    clicked
+        tree_label_button(ui, label, selected)
+    })
+    .inner
 }
 
 fn tree_loading_row(ui: &mut egui::Ui, depth: usize) {
@@ -2371,7 +3637,117 @@ mod tests {
     fn track_display_uses_artist_only_when_present() {
         let local = Track::local(PathBuf::from("/music/song.flac"), "Song", 1000);
         assert_eq!(track_display(&local), "Song");
-        let yandex = Track::yandex("1", "Song", vec!["Artist".into()], None, 1000, None);
+        let yandex = Track::yandex("1", "Song", vec!["Artist".into()], None, None, 1000, None);
         assert_eq!(track_display(&yandex), "Song — Artist");
+    }
+
+    #[test]
+    fn parses_timed_lrc_with_multiple_timestamps_and_metadata() {
+        let parsed = parse_lyrics(
+            "[ar:Artist]\n[ti:Song]\n[00:01.00]First line\n[00:05.50][00:09.00]Second line\n[Chorus]\n[01:02:03.250]Late",
+        );
+        assert!(parsed.timed);
+        assert_eq!(
+            parsed.lines,
+            vec![
+                LyricLine {
+                    time_ms: 1_000,
+                    text: "First line".into()
+                },
+                LyricLine {
+                    time_ms: 5_500,
+                    text: "Second line".into()
+                },
+                LyricLine {
+                    time_ms: 9_000,
+                    text: "Second line".into()
+                },
+                LyricLine {
+                    time_ms: 3_723_250,
+                    text: "Late".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn falls_back_to_plain_lyrics_without_timestamps() {
+        let parsed = parse_lyrics("[ar:Artist]\nLine one\n[Chorus]\nLine two");
+        assert!(!parsed.timed);
+        assert_eq!(
+            parsed
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Line one", "[Chorus]", "Line two"]
+        );
+    }
+
+    #[test]
+    fn selects_current_lyric_line_by_position() {
+        let lines = parse_lyrics("[00:01.00]One\n[00:05.50]Two\n[00:09.00]Three").lines;
+        assert_eq!(lyric_line_index(&lines, 0), Some(0));
+        assert_eq!(lyric_line_index(&lines, 1_000), Some(0));
+        assert_eq!(lyric_line_index(&lines, 5_499), Some(0));
+        assert_eq!(lyric_line_index(&lines, 5_500), Some(1));
+        assert_eq!(lyric_line_index(&lines, 9_000), Some(2));
+        assert_eq!(lyric_line_index(&lines, 60_000), Some(2));
+        assert_eq!(lyric_line_index(&[], 1_000), None);
+    }
+
+    #[test]
+    fn lyric_font_size_grows_for_shorter_lines() {
+        let width = 276.0;
+        let short = lyric_font_size("Hi", width, LYRICS_FONT_MAX, LYRICS_FONT_MIN);
+        let medium = lyric_font_size(
+            "Never gonna give you up",
+            width,
+            LYRICS_FONT_MAX,
+            LYRICS_FONT_MIN,
+        );
+        let long = lyric_font_size(
+            "A very long lyric line that keeps going and going forever",
+            width,
+            LYRICS_FONT_MAX,
+            LYRICS_FONT_MIN,
+        );
+        assert!(short > medium);
+        assert!(medium > long);
+        assert!(short <= LYRICS_FONT_MAX);
+        assert!(long >= LYRICS_FONT_MIN);
+    }
+
+    #[test]
+    fn queue_follow_scrolls_down_one_row_when_next_song_leaves_view() {
+        let step = 25.0;
+        let height = 21.0;
+        assert_eq!(
+            queue_follow_scroll_offset(2, step, height, 0.0, 100.0, 500.0),
+            None
+        );
+        let target = queue_follow_scroll_offset(4, step, height, 0.0, 100.0, 500.0)
+            .expect("row just below the view scrolls into view");
+        assert_eq!(target, 21.0);
+        assert_eq!(
+            queue_follow_scroll_offset(4, step, height, target, 100.0, 500.0),
+            None
+        );
+        let next = queue_follow_scroll_offset(5, step, height, target, 100.0, 500.0)
+            .expect("following row scrolls again");
+        assert_eq!(next, 46.0);
+        assert_eq!(
+            queue_follow_scroll_offset(0, step, height, 50.0, 100.0, 500.0),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn current_track_matches_by_id() {
+        let track = Track::yandex("42", "Song", vec!["Artist".into()], None, None, 1000, None);
+        let other = Track::yandex("43", "Other", Vec::new(), None, None, 1000, None);
+        assert!(is_current_track(Some(&track), &track));
+        assert!(!is_current_track(Some(&other), &track));
+        assert!(!is_current_track(None, &track));
     }
 }

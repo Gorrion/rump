@@ -22,6 +22,8 @@ pub struct Track {
     #[serde(default)]
     pub album: Option<String>,
     #[serde(default)]
+    pub album_id: Option<String>,
+    #[serde(default)]
     pub duration_ms: u64,
     #[serde(default)]
     pub cover_url: Option<String>,
@@ -34,6 +36,7 @@ impl Track {
         title: impl Into<String>,
         artists: Vec<String>,
         album: Option<String>,
+        album_id: Option<String>,
         duration_ms: u64,
         cover_url: Option<String>,
     ) -> Self {
@@ -43,6 +46,7 @@ impl Track {
             title: title.into(),
             artists,
             album,
+            album_id,
             duration_ms,
             cover_url,
             source: TrackSource::Yandex { track_id },
@@ -56,6 +60,7 @@ impl Track {
             title: title.into(),
             artists: Vec::new(),
             album: None,
+            album_id: None,
             duration_ms,
             cover_url: None,
             source: TrackSource::Local { path },
@@ -145,6 +150,8 @@ pub struct PlayerSnapshot {
     pub audio_backend: Option<String>,
     #[serde(default)]
     pub yandex_configured: bool,
+    #[serde(default)]
+    pub yandex_login_pending: bool,
     #[serde(default)]
     pub http_port: Option<u16>,
     #[serde(default)]

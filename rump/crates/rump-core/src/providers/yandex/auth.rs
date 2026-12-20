@@ -166,7 +166,7 @@ pub fn normalize_token_input(raw: &str) -> String {
     })
 }
 
-fn token_from_redirect(text: &str) -> Option<String> {
+pub(crate) fn token_from_redirect(text: &str) -> Option<String> {
     let (_, value) = text.split_once("access_token=")?;
     let token = value
         .split(['&', '#', '?', ' ', '\t', '\r', '\n'])

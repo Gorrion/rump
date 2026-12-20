@@ -37,6 +37,7 @@ const ENDPOINTS: &[&str] = &[
     "/setAlbum?id=...",
     "/setPlaylist?uid=...&kind=...",
     "/radio?id=user:onyourwave",
+    "/wave?track_id=...",
     "/status",
     "/state",
     "/api/state",
@@ -88,6 +89,7 @@ pub fn router(engine: Engine) -> Router {
         .route("/setAlbum", get(h_set_album))
         .route("/setPlaylist", get(h_set_playlist))
         .route("/radio", get(h_radio))
+        .route("/wave", get(h_wave))
         .route("/like", get(h_like))
         .route("/dislike", get(h_dislike))
         .route("/status", get(h_status))
@@ -270,6 +272,25 @@ async fn h_radio(
         return fail(StatusCode::BAD_REQUEST, "Missing ?id= station id");
     };
     from_result(engine.radio(id).await, "Radio started", &engine)
+}
+
+async fn h_wave(
+    State(engine): State<Arc<Engine>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResponse {
+    let track_id = query
+        .get("track_id")
+        .or_else(|| query.get("id"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let Some(track_id) = track_id else {
+        return fail(StatusCode::BAD_REQUEST, "Missing ?track_id= track id");
+    };
+    from_result(
+        engine.wave_by_track(track_id).await,
+        "Wave started",
+        &engine,
+    )
 }
 
 async fn h_search(

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, AUTHORIZATION};
+use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, AUTHORIZATION, USER_AGENT};
 use reqwest::multipart::Form;
 use serde_json::Value;
 use tokio::sync::OnceCell;
@@ -64,6 +64,38 @@ impl YandexClient {
         self.parse_envelope(response, path).await
     }
 
+    /// GET an API method with a specific User-Agent (some Yandex endpoints require a client UA).
+    pub async fn get_with_user_agent(&self, path: &str, user_agent: &str) -> Result<Value> {
+        let response = self
+            .with_auth(self.http.get(self.url(path)).header(USER_AGENT, user_agent))
+            .send()
+            .await
+            .map_err(|e| RumpError::Http(format!("GET {path} failed: {e}")))?;
+        self.parse_envelope(response, path).await
+    }
+
+    /// Fetch a plain-text resource from an absolute URL without sending the OAuth token.
+    pub async fn get_text_unauthenticated(&self, url: &str) -> Result<String> {
+        let response = self
+            .http
+            .get(url)
+            .header(ACCEPT_LANGUAGE, "ru")
+            .send()
+            .await
+            .map_err(|e| RumpError::Http(format!("GET {url} failed: {e}")))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| RumpError::Http(format!("failed to read response for {url}: {e}")))?;
+        if !status.is_success() {
+            return Err(RumpError::Provider(format!(
+                "request {url} failed with HTTP {status}"
+            )));
+        }
+        Ok(text)
+    }
+
     /// GET an absolute URL (e.g. a `downloadInfoUrl`) returning raw JSON.
     pub async fn get_raw(&self, url: &str) -> Result<Value> {
         let response = self
@@ -94,6 +126,16 @@ impl YandexClient {
         }
         let response = self
             .with_auth(self.http.post(self.url(path)).multipart(form))
+            .send()
+            .await
+            .map_err(|e| RumpError::Http(format!("POST {path} failed: {e}")))?;
+        self.parse_envelope(response, path).await
+    }
+
+    /// POST an application/x-www-form-urlencoded body and unwrap `result`.
+    pub async fn post_urlencoded(&self, path: &str, fields: &[(&str, String)]) -> Result<Value> {
+        let response = self
+            .with_auth(self.http.post(self.url(path)).form(fields))
             .send()
             .await
             .map_err(|e| RumpError::Http(format!("POST {path} failed: {e}")))?;

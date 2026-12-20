@@ -72,6 +72,14 @@ pub trait MusicProvider: Send + Sync {
         Err(unsupported(self.id(), "user playlists"))
     }
 
+    async fn create_playlist(&self, _title: &str) -> Result<PlaylistSummary> {
+        Err(unsupported(self.id(), "playlist creation"))
+    }
+
+    async fn add_track_to_playlist(&self, _uid: &str, _kind: &str, _track: &Track) -> Result<()> {
+        Err(unsupported(self.id(), "playlist editing"))
+    }
+
     async fn user_artists(&self) -> Result<Vec<ArtistSummary>> {
         Err(unsupported(self.id(), "user artists"))
     }
@@ -94,6 +102,10 @@ pub trait MusicProvider: Send + Sync {
 
     async fn report_play(&self, _track: &Track) -> Result<()> {
         Ok(())
+    }
+
+    async fn lyrics(&self, _track: &Track) -> Result<Option<String>> {
+        Ok(None)
     }
 }
 

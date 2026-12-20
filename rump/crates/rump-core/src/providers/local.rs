@@ -1,10 +1,15 @@
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::{MetadataOptions, StandardTagKey, Value as MetaValue};
+use symphonia::core::probe::Hint;
 
 use crate::audio::probe_duration_ms;
 use crate::error::{Result, RumpError};
-use crate::model::{StreamSource, Track};
+use crate::model::{StreamSource, Track, TrackSource};
 use crate::providers::MusicProvider;
 use crate::util::is_audio_path;
 
@@ -163,6 +168,136 @@ impl MusicProvider for LocalProvider {
     async fn search_tracks(&self, query: &str) -> Result<Vec<Track>> {
         Ok(self.search(query, None))
     }
+
+    async fn lyrics(&self, track: &Track) -> Result<Option<String>> {
+        let TrackSource::Local { path } = &track.source else {
+            return Ok(None);
+        };
+        Ok(read_local_lyrics(path))
+    }
+}
+
+/// Read lyrics from a sidecar `.lrc`/`.txt` file, falling back to embedded metadata tags.
+pub fn read_local_lyrics(path: &Path) -> Option<String> {
+    for ext in ["lrc", "LRC", "txt", "TXT"] {
+        let sidecar = path.with_extension(ext);
+        if sidecar == path {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&sidecar) else {
+            continue;
+        };
+        let cleaned = if ext.eq_ignore_ascii_case("lrc") {
+            clean_lrc(&raw)
+        } else {
+            raw
+        };
+        if let Some(text) = normalize_lyrics(&cleaned) {
+            return Some(text);
+        }
+    }
+    read_embedded_lyrics(path)
+}
+
+fn read_embedded_lyrics(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()?;
+    let mut format = probed.format;
+    let mut metadata = format.metadata();
+    let revision = metadata.skip_to_latest()?;
+    for tag in revision.tags() {
+        let is_lyrics = tag.std_key == Some(StandardTagKey::Lyrics)
+            || tag.key.to_ascii_lowercase().contains("lyric")
+            || tag.key.eq_ignore_ascii_case("USLT");
+        if !is_lyrics {
+            continue;
+        }
+        let MetaValue::String(raw) = &tag.value else {
+            continue;
+        };
+        if let Some(text) = normalize_lyrics(raw) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// Drop LRC metadata tags while preserving `[mm:ss.xx]` timestamps and lyric text.
+pub fn clean_lrc(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let mut rest = line.trim();
+        let mut timestamps = String::new();
+        while rest.starts_with('[') {
+            let Some(end) = rest.find(']') else {
+                break;
+            };
+            let content = &rest[1..end];
+            if is_lrc_timestamp(content) {
+                timestamps.push_str(&rest[..=end]);
+                rest = rest[end + 1..].trim_start();
+            } else if is_lrc_metadata(content) {
+                rest = rest[end + 1..].trim_start();
+            } else {
+                break;
+            }
+        }
+        let text = rest.trim_end();
+        if text.is_empty() {
+            continue;
+        }
+        if timestamps.is_empty() {
+            lines.push(text.to_string());
+        } else {
+            lines.push(format!("{timestamps}{text}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn is_lrc_timestamp(content: &str) -> bool {
+    content
+        .trim()
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit())
+}
+
+fn is_lrc_metadata(content: &str) -> bool {
+    let content = content.trim();
+    if content.is_empty() {
+        return false;
+    }
+    let lower = content.to_ascii_lowercase();
+    let Some((key, _)) = lower.split_once(':') else {
+        return false;
+    };
+    matches!(
+        key.trim(),
+        "ar" | "al" | "ti" | "by" | "offset" | "re" | "ve" | "length" | "au" | "lyricist"
+    )
+}
+
+fn normalize_lyrics(text: &str) -> Option<String> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -200,5 +335,37 @@ mod tests {
         let track = Track::local(path.clone(), "song", 0);
         let source = provider.resolve(&track).await.expect("resolve");
         assert_eq!(source, StreamSource::Local(path));
+    }
+
+    #[tokio::test]
+    async fn reads_lrc_sidecar_lyrics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("song.mp3");
+        std::fs::write(&path, b"not really audio").expect("write audio");
+        std::fs::write(
+            dir.path().join("song.lrc"),
+            "[ar:Artist]\n[00:01.00]First line\n[00:05.50][00:09.00]Second line\n[Chorus]\n",
+        )
+        .expect("write lrc");
+        let provider = LocalProvider::default();
+        let track = Track::local(path, "song", 0);
+        let lyrics = provider.lyrics(&track).await.expect("lyrics");
+        assert_eq!(
+            lyrics.as_deref(),
+            Some("[00:01.00]First line\n[00:05.50][00:09.00]Second line\n[Chorus]")
+        );
+    }
+
+    #[test]
+    fn cleans_lrc_metadata_while_preserving_timestamps_and_sections() {
+        assert_eq!(
+            clean_lrc("[ti:Song]\n[00:10.12]Hello\n[Chorus] sing\n[00:20]World"),
+            "[00:10.12]Hello\n[Chorus] sing\n[00:20]World"
+        );
+        assert_eq!(
+            clean_lrc("[ar:Artist]\n[offset:250]\n[00:01.00]First"),
+            "[00:01.00]First"
+        );
+        assert_eq!(clean_lrc("[ar:Only metadata]"), "");
     }
 }

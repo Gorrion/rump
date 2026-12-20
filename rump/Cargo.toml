@@ -18,12 +18,14 @@ repository = "https://example.invalid/rump"
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
+base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 libc = "0.2"
 libloading = "0.8"
 md-5 = "0.10"
 ksni = { version = "0.3", features = ["blocking"] }
+ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
 rustfft = "6"
 serde = { version = "1", features = ["derive"] }
