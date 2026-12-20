@@ -242,6 +242,16 @@ DISPLAY=:99 RUMP_AUDIO_NULL=1 ./target/debug/rumpd --http-port 18080 &
 DISPLAY=:99 ./target/debug/rump-ui --no-spawn
 ```
 
+### Packaging and releases
+
+Build all release assets (Linux `.deb`, `.rpm`, `.tar.gz`, `.AppImage`; Windows portable `.zip` and NSIS `-setup.exe`):
+
+```sh
+./packaging/build-all.sh
+```
+
+Individual builders: `./packaging/linux/build-linux.sh` and `./packaging/windows/build-windows.sh` (set `SKIP_BUILD=1` to reuse existing release binaries, or `DIST_DIR` to change the output directory). Artifacts are written to `dist/`. Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds the same assets on Ubuntu and attaches them to a GitHub Release.
+
 ### Linux notes and limitations
 
 - Wayland compositors intentionally ignore client-requested window positions; tile or stack the window with compositor rules using app id `rump`. `--always-on-top` works where the compositor supports it.
@@ -485,6 +495,16 @@ Xvfb :99 -screen 0 1280x1024x24 &
 DISPLAY=:99 RUMP_AUDIO_NULL=1 ./target/debug/rumpd --http-port 18080 &
 DISPLAY=:99 ./target/debug/rump-ui --no-spawn
 ```
+
+### Упаковка и релизы
+
+Сборка всех релизных артефактов (Linux `.deb`, `.rpm`, `.tar.gz`, `.AppImage`; Windows переносимый `.zip` и установщик NSIS `-setup.exe`):
+
+```sh
+./packaging/build-all.sh
+```
+
+Отдельные сборщики: `./packaging/linux/build-linux.sh` и `./packaging/windows/build-windows.sh` (`SKIP_BUILD=1` переиспользует уже собранные release-бинарники, `DIST_DIR` меняет каталог вывода). Артефакты складываются в `dist/`. Пуш тега `v*` запускает `.github/workflows/release.yml`, который собирает те же ассеты на Ubuntu и прикрепляет их к GitHub Release.
 
 ### Особенности Linux и ограничения
 

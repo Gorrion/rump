@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            rpm dpkg-dev desktop-file-utils zip \
+            nsis gcc-mingw-w64-x86-64
+
+      - name: Add Windows Rust target
+        working-directory: src
+        run: |
+          rustup show active-toolchain >/dev/null 2>&1 || true
+          rustup target add x86_64-pc-windows-gnu
+
+      - name: Build Linux packages
+        run: ./packaging/linux/build-linux.sh
+
+      - name: Build Windows installer
+        run: ./packaging/windows/build-windows.sh
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          draft: false
+          prerelease: false

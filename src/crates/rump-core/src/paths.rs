@@ -2,7 +2,12 @@ use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 
-/// Resolved XDG paths used by the core.
+#[cfg(unix)]
+const IPC_FILE_NAME: &str = "rumpd.sock";
+#[cfg(windows)]
+const IPC_FILE_NAME: &str = "rumpd.port";
+
+/// Resolved per-user paths used by the core.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     pub config_dir: PathBuf,
@@ -13,13 +18,30 @@ pub struct Paths {
 
 impl Paths {
     pub fn resolve() -> Self {
-        let config_dir = xdg_dir("XDG_CONFIG_HOME", ".config").join("rump");
-        let cache_dir = xdg_dir("XDG_CACHE_HOME", ".cache").join("rump");
-        let runtime_dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-            Some(dir) => PathBuf::from(dir).join("rump"),
-            None => std::env::temp_dir().join(format!("rump-{}", current_uid())),
+        #[cfg(unix)]
+        let (config_dir, cache_dir, runtime_dir) = {
+            let config_dir = xdg_dir("XDG_CONFIG_HOME", ".config").join("rump");
+            let cache_dir = xdg_dir("XDG_CACHE_HOME", ".cache").join("rump");
+            let runtime_dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+                Some(dir) => PathBuf::from(dir).join("rump"),
+                None => std::env::temp_dir().join(format!("rump-{}", current_uid())),
+            };
+            (config_dir, cache_dir, runtime_dir)
         };
-        let socket_path = runtime_dir.join("rumpd.sock");
+        #[cfg(windows)]
+        let (config_dir, cache_dir, runtime_dir) = {
+            let config_dir = env_dir("APPDATA")
+                .or_else(|| env_dir("USERPROFILE").map(|home| home.join("AppData/Roaming")))
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("Rump");
+            let cache_dir = env_dir("LOCALAPPDATA")
+                .or_else(|| env_dir("USERPROFILE").map(|home| home.join("AppData/Local")))
+                .unwrap_or_else(std::env::temp_dir)
+                .join("Rump");
+            let runtime_dir = std::env::temp_dir().join("rump");
+            (config_dir, cache_dir, runtime_dir)
+        };
+        let socket_path = runtime_dir.join(IPC_FILE_NAME);
         Self {
             config_dir,
             cache_dir,
@@ -34,7 +56,7 @@ impl Paths {
         let config_dir = base.join("config");
         let cache_dir = base.join("cache");
         let runtime_dir = base.join("run");
-        let socket_path = runtime_dir.join("rumpd.sock");
+        let socket_path = runtime_dir.join(IPC_FILE_NAME);
         Self {
             config_dir,
             cache_dir,
@@ -78,6 +100,7 @@ impl Paths {
     }
 }
 
+#[cfg(unix)]
 fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
     match std::env::var_os(var).filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
@@ -90,6 +113,14 @@ fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
     }
 }
 
+#[cfg(windows)]
+fn env_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn current_uid() -> u32 {
     // SAFETY: getuid has no preconditions and never fails.

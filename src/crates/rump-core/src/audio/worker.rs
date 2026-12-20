@@ -4,12 +4,11 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::audio::alsa::AlsaOutput;
 use crate::audio::decoder::FileDecoder;
 use crate::audio::equalizer::Equalizer;
 use crate::audio::output::{AudioOutput, NullOutput};
 use crate::audio::viz::{Analyzer, VizTap};
-use crate::audio::{AudioCommand, AudioConfig, AudioNotice, Progress};
+use crate::audio::{AudioCommand, AudioConfig, AudioNotice, Progress, open_platform_output};
 
 const IDLE_DECAY_INTERVAL: Duration = Duration::from_millis(33);
 
@@ -262,15 +261,15 @@ impl Worker {
                 .device
                 .clone()
                 .unwrap_or_else(|| "default".into());
-            match AlsaOutput::open(&device, rate) {
-                Ok(output) => {
-                    self.output = Some(Box::new(output));
+            match open_platform_output(&device, rate) {
+                Ok((output, backend)) => {
+                    self.output = Some(output);
                     self.output_rate = rate;
-                    self.backend = "alsa".into();
+                    self.backend = backend.into();
                     return Ok(());
                 }
                 Err(err) => {
-                    tracing::warn!(error = %err, device = %device, "ALSA output unavailable; using silent null output");
+                    tracing::warn!(error = %err, device = %device, "audio output unavailable; using silent null output");
                 }
             }
         }

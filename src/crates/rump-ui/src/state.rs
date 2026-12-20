@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use rump_core::ipc::{BlockingStream, connect_blocking};
 use rump_core::protocol::parse_server_message;
 use rump_core::{
     Event, HistoryEntry, MessageLevel, PlayerSnapshot, QueueSnapshot, ServerMessage, VizFrame,
@@ -120,21 +121,24 @@ pub fn spawn_event_thread(
 }
 
 fn refresh_tray(tray: &Option<TrayHandle>) {
+    #[cfg(target_os = "linux")]
     if let Some(handle) = tray {
         let _ = handle.update(|tray| tray.refresh());
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = tray;
 }
 
-fn connect_subscribed(socket: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+fn connect_subscribed(socket: &Path) -> std::io::Result<BlockingStream> {
     use std::io::Write;
-    let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+    let mut stream = connect_blocking(socket)?;
     stream.write_all(b"{\"action\":\"subscribe\",\"params\":{}}\n")?;
     stream.flush()?;
     Ok(stream)
 }
 
 fn read_events(
-    stream: std::os::unix::net::UnixStream,
+    stream: BlockingStream,
     shared: &SharedModel,
     ctx: &egui::Context,
     tray: &Option<TrayHandle>,
@@ -233,14 +237,21 @@ pub struct SpawnedDaemon {
 }
 
 impl SpawnedDaemon {
-    /// Spawn a sibling/`PATH` `rumpd` pointed at the same socket. Returns `None` if not found.
+    /// Spawn a sibling/`PATH` `rumpd` pointed at the same IPC endpoint. Returns `None` if not found.
     pub fn spawn(socket: &Path) -> Option<Self> {
+        let sibling_name = format!("rumpd{}", std::env::consts::EXE_SUFFIX);
         let sibling = std::env::current_exe()
             .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("rumpd")))
+            .and_then(|exe| exe.parent().map(|dir| dir.join(&sibling_name)))
             .filter(|path| path.is_file());
-        let program = sibling.unwrap_or_else(|| PathBuf::from("rumpd"));
+        let program = sibling.unwrap_or_else(|| PathBuf::from(&sibling_name));
         let mut command = ProcessCommand::new(program);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         command
             .arg("--socket")
             .arg(socket)
@@ -271,14 +282,15 @@ impl Drop for SpawnedDaemon {
 }
 
 pub fn socket_connectable(socket: &Path) -> bool {
-    std::os::unix::net::UnixStream::connect(socket).is_ok()
+    connect_blocking(socket).is_ok()
 }
 
-/// Opens an HTTPS URL in the default browser via `xdg-open`/`gio`.
+/// Opens an HTTPS URL in the default browser via `xdg-open`/`gio` or the Windows shell.
 pub fn open_in_browser(url: &str) -> Result<(), String> {
     if !url.starts_with("https://") {
         return Err("refusing to open a non-HTTPS URL".to_string());
     }
+    #[cfg(unix)]
     let spawned = ProcessCommand::new("xdg-open")
         .arg(url)
         .stdin(Stdio::null())
@@ -294,6 +306,13 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
                 .stderr(Stdio::null())
                 .spawn()
         });
+    #[cfg(windows)]
+    let spawned = ProcessCommand::new("cmd")
+        .args(["/C", "start", "", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
     match spawned {
         Ok(mut child) => {
             std::thread::spawn(move || {

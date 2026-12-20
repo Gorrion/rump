@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Rump
+Comment=Minimal audio player frontend
+Exec=rump-ui
+Icon=rump
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupNotify=true
+StartupWMClass=rump

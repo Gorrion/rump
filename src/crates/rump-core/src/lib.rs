@@ -13,6 +13,7 @@ pub mod history;
 pub mod http_api;
 pub mod ipc;
 pub mod model;
+#[cfg(target_os = "linux")]
 pub mod mpris;
 pub mod paths;
 pub mod protocol;

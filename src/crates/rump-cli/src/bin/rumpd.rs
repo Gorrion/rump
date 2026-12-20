@@ -8,7 +8,7 @@ use rump_core::{Engine, EngineOptions, Paths};
 #[derive(Debug, Parser)]
 #[command(name = "rumpd", version, about)]
 struct Args {
-    /// Unix socket path for the local IPC API (defaults to $XDG_RUNTIME_DIR/rump/rumpd.sock).
+    /// IPC endpoint path (Unix socket on Linux, loopback port file on Windows).
     #[arg(long, env = "RUMP_SOCKET", value_name = "PATH")]
     socket: Option<PathBuf>,
     /// Enable the local HTTP API on this port (0 picks a free port).
@@ -62,6 +62,7 @@ async fn run() -> anyhow::Result<()> {
         tracing::info!("HTTP API listening on http://127.0.0.1:{port}/");
     }
 
+    #[cfg(target_os = "linux")]
     let mpris = if args.no_mpris {
         None
     } else {
@@ -77,6 +78,8 @@ async fn run() -> anyhow::Result<()> {
             }
         }
     };
+    #[cfg(not(target_os = "linux"))]
+    let _ = args.no_mpris;
 
     let serve = rump_core::ipc::serve(&socket_path, engine.clone());
     tokio::pin!(serve);
@@ -89,6 +92,7 @@ async fn run() -> anyhow::Result<()> {
     };
 
     rump_core::ipc::cleanup_socket(&socket_path);
+    #[cfg(target_os = "linux")]
     if let Some(handle) = mpris {
         handle.shutdown().await;
     }
@@ -137,7 +141,24 @@ async fn shutdown_signal(watch_stdin: bool) {
     }
 }
 
-#[cfg(not(unix))]
-async fn shutdown_signal(_watch_stdin: bool) {
-    let _ = tokio::signal::ctrl_c().await;
+#[cfg(windows)]
+async fn shutdown_signal(watch_stdin: bool) {
+    use tokio::io::AsyncReadExt;
+    let stdin_eof = async {
+        if !watch_stdin {
+            std::future::pending::<()>().await;
+        }
+        let mut stdin = tokio::io::stdin();
+        let mut buffer = [0u8; 64];
+        loop {
+            match stdin.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = stdin_eof => {}
+    }
 }

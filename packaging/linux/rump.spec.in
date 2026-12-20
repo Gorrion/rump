@@ -1,0 +1,46 @@
+Name:           rump
+Version:        @VERSION@
+Release:        1
+Summary:        Minimal headless-core audio player with egui frontend
+License:        MIT
+URL:            https://github.com/Gorrion/rump
+BuildArch:      x86_64
+
+Requires:       alsa-lib
+Requires:       libX11
+Requires:       libxkbcommon-x11
+Requires:       libwayland-client
+Requires:       mesa-libGL
+Requires:       mesa-libEGL
+
+%description
+Rump is a minimalist audio player with a headless core daemon (rumpd),
+a control CLI (rump), and an egui desktop frontend (rump-ui). It supports
+local files and Yandex Music playback with a Winamp-style equalizer,
+visualization, MPRIS integration, and a compact single-window interface.
+
+%prep
+%build
+
+%install
+rm -rf %{buildroot}
+install -d %{buildroot}%{_bindir}
+install -m 755 @STAGE@/usr/bin/rump %{buildroot}%{_bindir}/rump
+install -m 755 @STAGE@/usr/bin/rumpd %{buildroot}%{_bindir}/rumpd
+install -m 755 @STAGE@/usr/bin/rump-ui %{buildroot}%{_bindir}/rump-ui
+install -d %{buildroot}%{_datadir}/applications
+install -m 644 @STAGE@/usr/share/applications/rump.desktop %{buildroot}%{_datadir}/applications/rump.desktop
+install -d %{buildroot}%{_datadir}/icons/hicolor/512x512/apps
+install -m 644 @STAGE@/usr/share/icons/hicolor/512x512/apps/rump.png %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/rump.png
+install -d %{buildroot}%{_docdir}/rump
+install -m 644 @README@ %{buildroot}%{_docdir}/rump/README.md
+install -m 644 @LICENSE@ %{buildroot}%{_docdir}/rump/LICENSE
+
+%files
+%{_bindir}/rump
+%{_bindir}/rumpd
+%{_bindir}/rump-ui
+%{_datadir}/applications/rump.desktop
+%{_datadir}/icons/hicolor/512x512/apps/rump.png
+%{_docdir}/rump/README.md
+%{_docdir}/rump/LICENSE

@@ -1,5 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -93,21 +94,28 @@ impl TokenStore {
             ))
         })?;
         // Best effort: keep the config directory private as well.
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
 
         let tmp_path = self.path.with_extension("json.tmp");
         let write_result = (|| -> std::io::Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp_path)?;
+            let mut options = OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut file = options.open(&tmp_path)?;
             file.write_all(token.as_bytes())?;
             file.write_all(b"\n")?;
             file.sync_all()?;
             drop(file);
+            #[cfg(unix)]
             fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+            #[cfg(windows)]
+            if self.path.exists() {
+                let _ = fs::remove_file(&self.path);
+            }
             fs::rename(&tmp_path, &self.path)?;
             Ok(())
         })();

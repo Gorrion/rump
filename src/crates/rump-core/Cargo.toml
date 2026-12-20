@@ -12,8 +12,6 @@ description = "Headless audio engine, queue, providers, FFT tap, IPC and HTTP AP
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
-libc.workspace = true
-libloading.workspace = true
 md-5.workspace = true
 reqwest.workspace = true
 ring.workspace = true
@@ -25,6 +23,12 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]

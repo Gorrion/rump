@@ -294,13 +294,14 @@ fn format_unix_time(ms: u64) -> String {
     format!("{hours:02}:{minutes:02}:{secs:02} UTC")
 }
 
-/// Opens an HTTPS URL in the user's default browser via `xdg-open`/`gio`.
+/// Opens an HTTPS URL in the user's default browser.
 /// Returns whether a launcher process could be spawned.
 pub fn open_browser(url: &str) -> bool {
     if !url.starts_with("https://") {
         return false;
     }
     use std::process::{Command, Stdio};
+    #[cfg(unix)]
     let spawned = Command::new("xdg-open")
         .arg(url)
         .stdin(Stdio::null())
@@ -316,6 +317,13 @@ pub fn open_browser(url: &str) -> bool {
                 .stderr(Stdio::null())
                 .spawn()
         });
+    #[cfg(windows)]
+    let spawned = Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
     match spawned {
         Ok(mut child) => {
             std::thread::spawn(move || {

@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::error::{Result, RumpError};
 use crate::providers::yandex::auth::{YANDEX_OAUTH_AUTHORIZE_URL, token_from_redirect};
 
+#[cfg(unix)]
 const BROWSER_CANDIDATES: [&str; 12] = [
     "google-chrome",
     "google-chrome-stable",
@@ -25,6 +26,16 @@ const BROWSER_CANDIDATES: [&str; 12] = [
     "vivaldi-stable",
     "yandex-browser",
     "yandex-browser-stable",
+];
+
+#[cfg(windows)]
+const WINDOWS_BROWSER_EXES: [&str; 6] = [
+    "chrome.exe",
+    "msedge.exe",
+    "brave.exe",
+    "vivaldi.exe",
+    "browser.exe",
+    "yandex.exe",
 ];
 
 const DEVTOOLS_READY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -165,26 +176,35 @@ impl Drop for BrowserLogin {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        #[allow(unsafe_code)]
-        // SAFETY: child.id() belongs to the browser process we spawned and it has not
-        // been reaped yet, so the pid is still ours to signal.
-        unsafe {
-            libc::kill(child.id() as i32, libc::SIGTERM);
-        }
-        std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) if std::time::Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    _ => break,
-                }
+        #[cfg(unix)]
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: child.id() belongs to the browser process we spawned and it has not
+            // been reaped yet, so the pid is still ours to signal.
+            unsafe {
+                libc::kill(child.id() as i32, libc::SIGTERM);
             }
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => return,
+                        Ok(None) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        _ => break,
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            // Terminate the browser process (and its child process tree) immediately.
             let _ = child.kill();
             let _ = child.wait();
-        });
+        }
     }
 }
 
@@ -272,15 +292,58 @@ fn prepare_profile_dir(dir: &Path) -> Result<()> {
 
 pub fn find_browser() -> Option<PathBuf> {
     if let Some(custom) = std::env::var_os("RUMP_LOGIN_BROWSER").filter(|value| !value.is_empty()) {
-        if custom.to_string_lossy().contains('/') {
+        let text = custom.to_string_lossy();
+        if text.contains('/') || text.contains('\\') {
             let path = PathBuf::from(custom);
             return is_executable(&path).then_some(path);
         }
-        return find_in_path(&custom);
+        if let Some(path) = find_in_path(&custom) {
+            return Some(path);
+        }
+        let path = PathBuf::from(custom);
+        return is_executable(&path).then_some(path);
     }
-    BROWSER_CANDIDATES
-        .iter()
-        .find_map(|name| find_in_path(OsStr::new(name)))
+    #[cfg(unix)]
+    {
+        BROWSER_CANDIDATES
+            .iter()
+            .find_map(|name| find_in_path(OsStr::new(name)))
+    }
+    #[cfg(windows)]
+    {
+        windows_browser_candidates()
+            .into_iter()
+            .chain(
+                WINDOWS_BROWSER_EXES
+                    .iter()
+                    .filter_map(|name| find_in_path(OsStr::new(name))),
+            )
+            .find(|path| is_executable(path))
+    }
+}
+
+#[cfg(windows)]
+fn windows_browser_candidates() -> Vec<PathBuf> {
+    const RELATIVE: [&str; 5] = [
+        r"Google\Chrome\Application\chrome.exe",
+        r"Microsoft\Edge\Application\msedge.exe",
+        r"BraveSoftware\Brave-Browser\Application\brave.exe",
+        r"Vivaldi\Application\vivaldi.exe",
+        r"Yandex\YandexBrowser\Application\browser.exe",
+    ];
+    let mut roots = Vec::new();
+    for var in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+        if let Some(dir) = std::env::var_os(var).filter(|value| !value.is_empty()) {
+            roots.push(PathBuf::from(dir));
+        }
+    }
+    let mut candidates = Vec::with_capacity(roots.len() * RELATIVE.len());
+    for root in &roots {
+        for rel in RELATIVE {
+            candidates.push(root.join(rel));
+        }
+    }
+    candidates
 }
 
 fn find_in_path(name: &OsStr) -> Option<PathBuf> {

@@ -1,5 +1,8 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod app;
 mod brand;
+#[cfg(target_os = "linux")]
 mod desktop;
 mod equalizer;
 mod hotkeys;
@@ -7,6 +10,10 @@ mod icons;
 mod prefs;
 mod state;
 mod theme;
+#[cfg(target_os = "linux")]
+mod tray;
+#[cfg(not(target_os = "linux"))]
+#[path = "tray_stub.rs"]
 mod tray;
 
 use std::path::PathBuf;
@@ -58,6 +65,7 @@ fn init_tracing() {
 fn main() {
     init_tracing();
     let args = Args::parse();
+    #[cfg(target_os = "linux")]
     desktop::ensure_desktop_entry();
     let socket = args.socket.unwrap_or_else(default_socket_path);
     let always_on_top = args.always_on_top;

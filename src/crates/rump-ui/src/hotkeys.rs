@@ -1,3 +1,6 @@
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 
@@ -275,6 +278,7 @@ fn lookup_keysym(key: &str) -> Option<u32> {
 }
 
 /// Spawn the X11 global hotkey listener. Fails soft when there is no X11 display.
+#[cfg(target_os = "linux")]
 pub fn spawn_global_hotkeys(
     settings: HotkeysSettings,
     shared: SharedModel,
@@ -307,6 +311,18 @@ pub fn spawn_global_hotkeys(
         });
 }
 
+/// Global hotkeys are only implemented for X11; in-app shortcuts still work elsewhere.
+#[cfg(not(target_os = "linux"))]
+pub fn spawn_global_hotkeys(
+    _settings: HotkeysSettings,
+    _shared: SharedModel,
+    _command_tx: Sender<UiCommand>,
+    _ctx: egui::Context,
+) {
+    tracing::info!("global hotkeys are not supported on this platform; in-app shortcuts still work");
+}
+
+#[cfg(target_os = "linux")]
 fn run_x11_hotkeys(
     bindings: Vec<GlobalBinding>,
     shared: SharedModel,

@@ -1,8 +1,11 @@
+#[cfg(target_os = "linux")]
 mod alsa;
 mod decoder;
 mod equalizer;
 mod output;
 mod viz;
+#[cfg(windows)]
+mod winmm;
 mod worker;
 
 use std::path::PathBuf;
@@ -15,11 +18,42 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::model::{EqualizerSettings, Track};
 
+#[cfg(target_os = "linux")]
 pub use self::alsa::AlsaOutput;
 pub use self::decoder::{FileDecoder, probe_duration_ms};
 pub use self::equalizer::Equalizer;
 pub use self::output::{AudioOutput, NullOutput};
 pub use self::viz::{Analyzer, VizTap};
+#[cfg(windows)]
+pub use self::winmm::WinMmOutput;
+
+/// Open the platform's default audio output for the given sample rate.
+pub fn open_platform_output(
+    device: &str,
+    sample_rate: u32,
+) -> crate::error::Result<(Box<dyn AudioOutput>, &'static str)> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok((
+            Box::new(AlsaOutput::open(device, sample_rate)?),
+            "alsa",
+        ))
+    }
+    #[cfg(windows)]
+    {
+        Ok((
+            Box::new(WinMmOutput::open(device, sample_rate)?),
+            "winmm",
+        ))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (device, sample_rate);
+        Err(crate::error::RumpError::Audio(
+            "no audio output backend is available on this platform".into(),
+        ))
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct AudioConfig {

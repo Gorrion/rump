@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 use crate::audio::alsa::AlsaOutput;
 use crate::error::Result;
 
@@ -14,6 +15,7 @@ pub trait AudioOutput {
     fn close(&mut self);
 }
 
+#[cfg(target_os = "linux")]
 impl AudioOutput for AlsaOutput {
     fn open(&mut self, _sample_rate: u32) -> Result<()> {
         Ok(())

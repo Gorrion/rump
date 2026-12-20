@@ -314,7 +314,7 @@ async fn ipc_server_roundtrip_and_events() {
     let raw_socket = engine.paths().socket_path.clone();
     let first_event = tokio::task::spawn_blocking(move || {
         use std::io::{BufRead, BufReader, Write};
-        let stream = std::os::unix::net::UnixStream::connect(raw_socket).expect("connect");
+        let stream = rump_core::ipc::connect_blocking(&raw_socket).expect("connect");
         let mut writer = stream.try_clone().expect("clone");
         writer
             .write_all(b"{\"action\":\"subscribe\",\"params\":{}}\n")
