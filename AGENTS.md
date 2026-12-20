@@ -3,7 +3,7 @@
 
 ## Project Overview
 
-We are building a new Rust audio player inside the `rump/` workspace, porting the functionality of `yaamp` (with reference/inspiration from `ramp/`).
+We are building a new Rust audio player inside the `src/` workspace, porting the functionality of `yaamp` (with reference/inspiration from `ramp/`).
 
 Key requirements:
 - **No Winamp skin compatibility**: Do not implement `.wsz` skin parsers or Winamp-era UI clones.
@@ -18,7 +18,7 @@ Key requirements:
 
 ## Workspace & Reference Paths
 
-- `rump/` — Target Rust workspace (implement all new code here).
+- `src/` — Target Rust workspace (implement all new code here).
 - `yaamp/` — Reference source code for features, auth/provider flows, and domain behavior (read-only reference; do not modify).
 - `ramp/` — Secondary reference/existing codebase (read-only reference unless explicitly instructed otherwise).
 
@@ -33,12 +33,12 @@ Key requirements:
    - Keep streaming service logic (such as Yandex Music features from `yaamp`) behind a `MusicProvider` trait alongside a local-files provider.
    - Never log or hardcode auth tokens; store secrets securely or outside versioned files.
 4. **No Cross-Folder Side Effects**
-   - Keep edits scoped to `rump/`. Treat `yaamp/` and `ramp/` as read-only inputs for feature parity checks.
+   - Keep edits scoped to `src/`. Treat `yaamp/` and `ramp/` as read-only inputs for feature parity checks.
 
 ## Suggested Workspace Layout
 
 ```text
-rump/
+src/
   Cargo.toml
   crates/
     rump-core/       # Headless engine, decoder, queue, FFT tap, providers, IPC

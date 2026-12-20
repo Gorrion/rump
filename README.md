@@ -4,7 +4,7 @@
 
 > Headless-first music player for Linux in Rust with a compact egui desktop frontend.
 
-![Rump desktop app](docs/screenshot.png)
+![Rump desktop app](src/docs/screenshot.png)
 
 *Rump playing Yandex Music's My Wave with playback controls, playlist, and live visualizer.*
 
@@ -30,7 +30,7 @@ Rump is a headless-first Rust audio player for Linux. A display-free daemon (`ru
 ### Architecture
 
 ```text
-rump/
+src/
   Cargo.toml
   crates/
     rump-core/   # headless engine: decode, audio, equalizer, queue, providers, cache,
@@ -274,7 +274,7 @@ Rump — это headless-first аудиоплеер для Linux, написан
 ### Архитектура
 
 ```text
-rump/
+src/
   Cargo.toml
   crates/
     rump-core/   # headless-ядро: декодер, аудио, эквалайзер, очередь, провайдеры, кеш,

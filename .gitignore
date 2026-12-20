@@ -30,6 +30,6 @@ token
 Thumbs.db
 desktop.ini
 
-# Node/web tooling (if any is added under rump/)
+# Node/web tooling (if any is added under src/)
 node_modules/
 dist/
