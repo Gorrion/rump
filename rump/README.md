@@ -97,6 +97,7 @@ cargo build --workspace
 # Minimal UI (spawns a sibling/PATH rumpd if none is reachable, unless --no-spawn)
 ./target/debug/rump-ui
 ./target/debug/rump-ui --no-spawn --always-on-top
+./target/debug/rump-ui --no-tray --no-global-hotkeys   # disable tray / X11 global hotkeys
 ```
 
 Audio backend selection: dynamic ALSA on `$RUMP_AUDIO_DEVICE` / `--audio-device`; if ALSA is
@@ -179,7 +180,40 @@ widget adds it to the vertical stack and grows the window height to fit; hiding 
 window height accordingly.
 
 All state comes from the core's event/snapshot stream; the UI reconnects automatically if the
-daemon restarts, shows connection errors, and terminates a daemon it spawned on exit.
+daemon restarts, and shuts down any daemon it spawned when the UI exits (including when the UI
+process is killed). A `rumpd` started independently is left running.
+
+### Hotkeys
+
+In-app keyboard shortcuts work whenever the window is focused and no text field is being edited
+(the **Hotkeys** toolbar menu lists them, including the configured global bindings):
+
+| Keys | Action |
+| --- | --- |
+| `Space` / `MediaPlayPause` | Play / pause |
+| `N` / `MediaTrackNext` / `Ctrl+Right` | Next track |
+| `P` / `MediaTrackPrevious` / `Ctrl+Left` | Previous track |
+| `Left` / `Right` | Seek back / forward 5s |
+| `Up` / `Down` / media volume keys | Volume +5 / -5 |
+| `S` / `MediaStop` | Stop |
+| `R` | Cycle repeat mode |
+
+Configurable global X11 hotkeys are enabled by default and defined under `hotkeys` in
+`settings.json` (defaults use `Ctrl+Alt+` combinations, e.g. `Ctrl+Alt+Space`, `Ctrl+Alt+Left/Right`,
+`Ctrl+Alt+Up/Down`, `Ctrl+Alt+S`, `Ctrl+Alt+R`, `Ctrl+Alt+Shift+Left/Right`; set `enabled: false` or
+clear a string to disable one). Combos use `Ctrl`/`Alt`/`Shift`/`Super` plus key names, F1–F35,
+media keys (`XF86AudioPlay`, `XF86AudioNext`, ...), or single characters. On Wayland, X11 grabs only
+reach XWayland windows, so use the in-app shortcuts or bind keys in your desktop settings. Invalid
+or already-taken bindings are logged and skipped without affecting the rest.
+
+### Linux tray menu
+
+On Linux the UI registers a StatusNotifierItem (via D-Bus) with a control menu: Play/Pause,
+Previous, Next, Stop, **Show / Hide Window**, and **Quit Rump**, plus a now-playing tooltip and a
+dynamic play/pause icon. Left-click toggles window visibility, middle-click toggles playback, and
+scrolling over the icon adjusts volume. Closing the window or choosing **Quit Rump** in the tray
+menu exits the UI and shuts down a daemon it spawned. Use `--no-tray` if no StatusNotifier host is
+available or you do not want a tray icon.
 
 ## Visualization pipeline
 
@@ -191,7 +225,8 @@ exposes the same data at `/api/viz`.
 
 ## Configuration and data
 
-- `$XDG_CONFIG_HOME/rump/settings.json` — volume, `music_dirs`, `audio_device`, `http.{enabled,port}`
+- `$XDG_CONFIG_HOME/rump/settings.json` — volume, `music_dirs`, `audio_device`, `http.{enabled,port}`,
+  `hotkeys.{enabled,toggle,next,previous,stop,repeat,volume_up,volume_down,seek_forward,seek_backward}`
 - `$XDG_CONFIG_HOME/rump/history.json` — play history
 - `$XDG_CONFIG_HOME/rump/token` — Yandex Music token (0600)
 - `$XDG_CACHE_HOME/rump/` — cached remote track downloads
@@ -227,7 +262,9 @@ DISPLAY=:99 ./target/debug/rump-ui --no-spawn
 - `--always-on-top` works on both X11 and Wayland (via the compositor's foreign-toplevel support
   where available).
 - MPRIS (`org.mpris.MediaPlayer2`) integration is **not implemented**; use `rump` CLI, the IPC
-  socket, or the HTTP API for external control.
+  socket, the tray menu, hotkeys, or the HTTP API for external control.
+- Global hotkeys use X11 key grabs (`x11rb`) and are skipped when `DISPLAY` is unset. The tray
+  uses the freedesktop StatusNotifierItem D-Bus protocol and disappears gracefully without a host.
 
 ## yaamp parity and deviations
 

@@ -23,11 +23,44 @@ impl Default for HttpSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
+pub struct HotkeysSettings {
+    pub enabled: bool,
+    pub toggle: String,
+    pub next: String,
+    pub previous: String,
+    pub stop: String,
+    pub repeat: String,
+    pub volume_up: String,
+    pub volume_down: String,
+    pub seek_forward: String,
+    pub seek_backward: String,
+}
+
+impl Default for HotkeysSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            toggle: "Ctrl+Alt+Space".to_string(),
+            next: "Ctrl+Alt+Right".to_string(),
+            previous: "Ctrl+Alt+Left".to_string(),
+            stop: "Ctrl+Alt+S".to_string(),
+            repeat: "Ctrl+Alt+R".to_string(),
+            volume_up: "Ctrl+Alt+Up".to_string(),
+            volume_down: "Ctrl+Alt+Down".to_string(),
+            seek_forward: "Ctrl+Alt+Shift+Right".to_string(),
+            seek_backward: "Ctrl+Alt+Shift+Left".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct Settings {
     pub volume: u8,
     pub music_dirs: Vec<PathBuf>,
     pub audio_device: Option<String>,
     pub http: HttpSettings,
+    pub hotkeys: HotkeysSettings,
 }
 
 impl Default for Settings {
@@ -44,6 +77,7 @@ impl Default for Settings {
             music_dirs,
             audio_device: None,
             http: HttpSettings::default(),
+            hotkeys: HotkeysSettings::default(),
         }
     }
 }

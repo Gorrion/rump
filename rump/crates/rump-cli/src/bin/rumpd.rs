@@ -20,6 +20,12 @@ struct Args {
     /// Never touch audio hardware; pace playback with the null sink.
     #[arg(long)]
     null_audio: bool,
+    /// Shut down when stdin reaches EOF (used when spawned by rump-ui).
+    #[arg(long)]
+    exit_with_parent: bool,
+    /// Disable the MPRIS D-Bus service (org.mpris.MediaPlayer2.rump).
+    #[arg(long)]
+    no_mpris: bool,
 }
 
 #[tokio::main]
@@ -56,24 +62,44 @@ async fn run() -> anyhow::Result<()> {
         tracing::info!("HTTP API listening on http://127.0.0.1:{port}/");
     }
 
+    let mpris = if args.no_mpris {
+        None
+    } else {
+        match rump_core::mpris::spawn(engine.clone()).await {
+            Ok(Some(handle)) => {
+                tracing::info!(bus = rump_core::mpris::BUS_NAME, "MPRIS service registered");
+                Some(handle)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!(error = %err, "MPRIS service unavailable");
+                None
+            }
+        }
+    };
+
     let serve = rump_core::ipc::serve(&socket_path, engine.clone());
     tokio::pin!(serve);
     let result = tokio::select! {
         result = &mut serve => result,
-        _ = shutdown_signal() => {
+        _ = shutdown_signal(args.exit_with_parent) => {
             tracing::info!("shutdown signal received");
             Ok(())
         }
     };
 
     rump_core::ipc::cleanup_socket(&socket_path);
+    if let Some(handle) = mpris {
+        handle.shutdown().await;
+    }
     engine.shutdown().await;
     result?;
     Ok(())
 }
 
 #[cfg(unix)]
-async fn shutdown_signal() {
+async fn shutdown_signal(watch_stdin: bool) {
+    use tokio::io::AsyncReadExt;
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = match signal(SignalKind::terminate()) {
         Ok(stream) => stream,
@@ -91,13 +117,27 @@ async fn shutdown_signal() {
             return;
         }
     };
+    let stdin_eof = async {
+        if !watch_stdin {
+            std::future::pending::<()>().await;
+        }
+        let mut stdin = tokio::io::stdin();
+        let mut buffer = [0u8; 64];
+        loop {
+            match stdin.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    };
     tokio::select! {
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
+        _ = stdin_eof => {}
     }
 }
 
 #[cfg(not(unix))]
-async fn shutdown_signal() {
+async fn shutdown_signal(_watch_stdin: bool) {
     let _ = tokio::signal::ctrl_c().await;
 }

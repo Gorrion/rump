@@ -12,6 +12,8 @@ use rump_core::{
 };
 use serde_json::Value;
 
+use crate::tray::TrayHandle;
+
 pub type Reply = Result<Value, String>;
 
 /// Latest core data mirrored from the IPC event stream, plus UI-notification state.
@@ -69,7 +71,12 @@ pub fn push_notice(shared: &SharedModel, level: MessageLevel, text: impl Into<St
 }
 
 /// Background thread that keeps a subscribed IPC connection alive and mirrors events.
-pub fn spawn_event_thread(socket: PathBuf, shared: SharedModel, ctx: egui::Context) {
+pub fn spawn_event_thread(
+    socket: PathBuf,
+    shared: SharedModel,
+    ctx: egui::Context,
+    tray: Option<TrayHandle>,
+) {
     let _ = std::thread::Builder::new()
         .name("rump-ui-events".to_string())
         .spawn(move || {
@@ -82,13 +89,15 @@ pub fn spawn_event_thread(socket: PathBuf, shared: SharedModel, ctx: egui::Conte
                             model.connection_error = None;
                             model.versions.state = model.versions.state.wrapping_add(1);
                         }
+                        refresh_tray(&tray);
                         ctx.request_repaint();
-                        read_events(stream, &shared, &ctx);
+                        read_events(stream, &shared, &ctx, &tray);
                         {
                             let mut model = lock_model(&shared);
                             model.connected = false;
                             model.versions.state = model.versions.state.wrapping_add(1);
                         }
+                        refresh_tray(&tray);
                         ctx.request_repaint();
                     }
                     Err(err) => {
@@ -100,6 +109,7 @@ pub fn spawn_event_thread(socket: PathBuf, shared: SharedModel, ctx: egui::Conte
                         if changed {
                             model.versions.state = model.versions.state.wrapping_add(1);
                             drop(model);
+                            refresh_tray(&tray);
                             ctx.request_repaint();
                         }
                     }
@@ -107,6 +117,12 @@ pub fn spawn_event_thread(socket: PathBuf, shared: SharedModel, ctx: egui::Conte
                 std::thread::sleep(Duration::from_millis(600));
             }
         });
+}
+
+fn refresh_tray(tray: &Option<TrayHandle>) {
+    if let Some(handle) = tray {
+        let _ = handle.update(|tray| tray.refresh());
+    }
 }
 
 fn connect_subscribed(socket: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
@@ -117,7 +133,12 @@ fn connect_subscribed(socket: &Path) -> std::io::Result<std::os::unix::net::Unix
     Ok(stream)
 }
 
-fn read_events(stream: std::os::unix::net::UnixStream, shared: &SharedModel, ctx: &egui::Context) {
+fn read_events(
+    stream: std::os::unix::net::UnixStream,
+    shared: &SharedModel,
+    ctx: &egui::Context,
+    tray: &Option<TrayHandle>,
+) {
     use std::io::BufRead;
     let mut reader = std::io::BufReader::new(stream);
     let mut line = String::new();
@@ -133,7 +154,11 @@ fn read_events(stream: std::os::unix::net::UnixStream, shared: &SharedModel, ctx
         }
         match parse_server_message(trimmed) {
             Ok(ServerMessage::Event(event)) => {
+                let state_changed = matches!(event, Event::State(_));
                 apply_event(shared, event);
+                if state_changed {
+                    refresh_tray(tray);
+                }
                 ctx.request_repaint();
             }
             Ok(ServerMessage::Response(_)) => {}
@@ -200,21 +225,49 @@ pub fn spawn_command_thread(
         });
 }
 
-/// Spawn a sibling/`PATH` `rumpd` pointed at the same socket. Returns `None` if not found.
-pub fn spawn_daemon(socket: &Path) -> Option<Child> {
-    let sibling = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("rumpd")))
-        .filter(|path| path.is_file());
-    let program = sibling.unwrap_or_else(|| PathBuf::from("rumpd"));
-    let mut command = ProcessCommand::new(program);
-    command
-        .arg("--socket")
-        .arg(socket)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
-    command.spawn().ok()
+/// A `rumpd` spawned by the UI. Its stdin pipe doubles as a liveness signal: rumpd exits
+/// with `--exit-with-parent` when the write end closes, so it shuts down even if the UI is
+/// killed. `Drop` also waits briefly for that graceful exit before forcing the child down.
+pub struct SpawnedDaemon {
+    child: Child,
+}
+
+impl SpawnedDaemon {
+    /// Spawn a sibling/`PATH` `rumpd` pointed at the same socket. Returns `None` if not found.
+    pub fn spawn(socket: &Path) -> Option<Self> {
+        let sibling = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("rumpd")))
+            .filter(|path| path.is_file());
+        let program = sibling.unwrap_or_else(|| PathBuf::from("rumpd"));
+        let mut command = ProcessCommand::new(program);
+        command
+            .arg("--socket")
+            .arg(socket)
+            .arg("--exit-with-parent")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        command.spawn().ok().map(|child| Self { child })
+    }
+}
+
+impl Drop for SpawnedDaemon {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 pub fn socket_connectable(socket: &Path) -> bool {

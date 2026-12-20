@@ -13,6 +13,7 @@ pub mod history;
 pub mod http_api;
 pub mod ipc;
 pub mod model;
+pub mod mpris;
 pub mod paths;
 pub mod protocol;
 pub mod providers;
@@ -39,4 +40,4 @@ pub use crate::providers::{
     YANDEX_OAUTH_AUTHORIZE_URL, YandexProvider, normalize_token_input,
 };
 pub use crate::queue::Queue;
-pub use crate::settings::{HttpSettings, Settings};
+pub use crate::settings::{HotkeysSettings, HttpSettings, Settings};

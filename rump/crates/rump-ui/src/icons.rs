@@ -1,0 +1,225 @@
+use eframe::egui::{
+    self, Color32, CursorIcon, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, Widget,
+};
+
+use crate::theme::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Play,
+    Pause,
+    Prev,
+    Next,
+    Stop,
+    Repeat,
+    RepeatOne,
+    Heart,
+    HeartBroken,
+    Search,
+    Close,
+    Hide,
+}
+
+pub fn paint_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    icon: Icon,
+    color: Color32,
+    cutout: Color32,
+) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height());
+    let p = |x: f32, y: f32| Pos2::new(c.x + x * s, c.y + y * s);
+    let lw = (s * 0.095).max(1.2);
+    let line = |a: (f32, f32), b: (f32, f32)| {
+        painter.line_segment([p(a.0, a.1), p(b.0, b.1)], Stroke::new(lw, color));
+    };
+    let poly = |pts: &[(f32, f32)]| {
+        let pts: Vec<Pos2> = pts.iter().map(|&(x, y)| p(x, y)).collect();
+        painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+    };
+    let heart = || {
+        painter.circle_filled(p(-0.125, -0.065), 0.135 * s, color);
+        painter.circle_filled(p(0.125, -0.065), 0.135 * s, color);
+        poly(&[(-0.25, -0.01), (0.25, -0.01), (0.0, 0.29)]);
+    };
+
+    match icon {
+        Icon::Play => poly(&[(-0.24, -0.30), (-0.24, 0.30), (0.30, 0.0)]),
+        Icon::Pause => {
+            painter.rect_filled(
+                Rect::from_min_max(p(-0.26, -0.28), p(-0.08, 0.28)),
+                1.0,
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(p(0.08, -0.28), p(0.26, 0.28)),
+                1.0,
+                color,
+            );
+        }
+        Icon::Prev => {
+            painter.rect_filled(
+                Rect::from_min_max(p(-0.28, -0.26), p(-0.18, 0.26)),
+                1.0,
+                color,
+            );
+            poly(&[(-0.14, 0.0), (0.04, -0.28), (0.04, 0.28)]);
+        }
+        Icon::Next => {
+            painter.rect_filled(
+                Rect::from_min_max(p(0.18, -0.26), p(0.28, 0.26)),
+                1.0,
+                color,
+            );
+            poly(&[(0.14, 0.0), (-0.04, -0.28), (-0.04, 0.28)]);
+        }
+        Icon::Stop => {
+            painter.rect_filled(
+                Rect::from_min_max(p(-0.24, -0.24), p(0.24, 0.24)),
+                1.0,
+                color,
+            );
+        }
+        Icon::Repeat | Icon::RepeatOne => {
+            line((-0.24, -0.14), (0.20, -0.14));
+            line((0.20, -0.14), (0.08, -0.25));
+            line((0.20, -0.14), (0.08, -0.03));
+            line((0.24, 0.14), (-0.20, 0.14));
+            line((-0.20, 0.14), (-0.08, 0.03));
+            line((-0.20, 0.14), (-0.08, 0.25));
+            if icon == Icon::RepeatOne {
+                line((0.0, -0.07), (0.0, 0.07));
+                line((-0.05, -0.02), (0.0, -0.07));
+            }
+        }
+        Icon::Heart => heart(),
+        Icon::HeartBroken => {
+            heart();
+            let crack = vec![
+                p(0.03, -0.27),
+                p(-0.05, -0.11),
+                p(0.06, 0.0),
+                p(-0.05, 0.13),
+                p(0.02, 0.30),
+            ];
+            painter.add(egui::Shape::line(
+                crack,
+                Stroke::new((lw * 1.2).max(1.4), cutout),
+            ));
+        }
+        Icon::Search => {
+            painter.circle_stroke(p(-0.06, -0.06), 0.20 * s, Stroke::new(lw, color));
+            line((0.09, 0.09), (0.27, 0.27));
+        }
+        Icon::Close => {
+            line((-0.22, -0.22), (0.22, 0.22));
+            line((-0.22, 0.22), (0.22, -0.22));
+        }
+        Icon::Hide => line((-0.22, 0.0), (0.22, 0.0)),
+    }
+}
+
+pub struct IconButton<'a> {
+    icon: Icon,
+    size: Vec2,
+    active: bool,
+    enabled: bool,
+    tooltip: &'a str,
+}
+
+impl<'a> IconButton<'a> {
+    pub fn new(icon: Icon, size: Vec2) -> Self {
+        Self {
+            icon,
+            size,
+            active: false,
+            enabled: true,
+            tooltip: "",
+        }
+    }
+
+    pub fn active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    pub fn tooltip(mut self, tooltip: &'a str) -> Self {
+        self.tooltip = tooltip;
+        self
+    }
+}
+
+impl Widget for IconButton<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let sense = if self.enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, response) = ui.allocate_exact_size(self.size, sense);
+        let hovered = self.enabled && response.hovered();
+        let pressed = self.enabled && response.is_pointer_button_down_on();
+        let fill = if !self.enabled {
+            BUTTON_DISABLED
+        } else if pressed {
+            BUTTON_DOWN
+        } else if self.active {
+            BUTTON_ACTIVE
+        } else if hovered {
+            BUTTON_HOVER
+        } else {
+            BUTTON_FILL
+        };
+
+        let painter = ui.painter();
+        painter.rect_filled(rect, 2.0, fill);
+        painter.rect_stroke(rect, 2.0, Stroke::new(1.0, CARD_STROKE), StrokeKind::Inside);
+
+        let inner = rect.shrink(1.5);
+        let (light, dark) = if pressed {
+            (BEVEL_DARK, BEVEL_LIGHT)
+        } else {
+            (BEVEL_LIGHT, BEVEL_DARK)
+        };
+        let (light, dark) = if self.enabled {
+            (light, dark)
+        } else {
+            (CARD_STROKE, CARD_STROKE)
+        };
+        let bevel = |a: Pos2, b: Pos2, c: Color32| {
+            painter.line_segment([a, b], Stroke::new(1.0, c));
+        };
+        bevel(inner.left_top(), inner.right_top(), light);
+        bevel(inner.left_top(), inner.left_bottom(), light);
+        bevel(inner.left_bottom(), inner.right_bottom(), dark);
+        bevel(inner.right_top(), inner.right_bottom(), dark);
+
+        let icon_color = if !self.enabled {
+            DISABLED_COLOR
+        } else if self.active && !pressed {
+            LCD_GREEN
+        } else {
+            TEXT_COLOR
+        };
+        let icon_size = (self.size.x.min(self.size.y) * 0.58).max(8.0);
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
+        paint_icon(painter, icon_rect, self.icon, icon_color, fill);
+
+        let response = if self.enabled {
+            response.on_hover_cursor(CursorIcon::PointingHand)
+        } else {
+            response
+        };
+        if self.tooltip.is_empty() {
+            response
+        } else {
+            response.on_hover_text(self.tooltip)
+        }
+    }
+}

@@ -1,18 +1,24 @@
 mod app;
+mod hotkeys;
+mod icons;
 mod state;
+mod theme;
+mod tray;
 
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use clap::Parser;
-use rump_core::default_socket_path;
+use rump_core::{Paths, Settings, default_socket_path};
 
 use crate::app::RumpApp;
+use crate::hotkeys::spawn_global_hotkeys;
 use crate::state::{
-    Model, SharedModel, UiCommand, socket_connectable, spawn_command_thread, spawn_daemon,
+    Model, SharedModel, SpawnedDaemon, UiCommand, socket_connectable, spawn_command_thread,
     spawn_event_thread,
 };
+use crate::tray::{WindowAction, spawn_tray};
 
 /// Minimal visual frontend for the headless Rump audio daemon.
 #[derive(Debug, Parser)]
@@ -27,6 +33,12 @@ struct Args {
     /// Keep the window above other windows (handy for a compact side panel).
     #[arg(long)]
     always_on_top: bool,
+    /// Disable the Linux system tray / status-notifier menu.
+    #[arg(long)]
+    no_tray: bool,
+    /// Disable global X11 hotkeys (in-app keyboard shortcuts still work).
+    #[arg(long)]
+    no_global_hotkeys: bool,
 }
 
 fn init_tracing() {
@@ -43,9 +55,13 @@ fn main() {
     let args = Args::parse();
     let socket = args.socket.unwrap_or_else(default_socket_path);
     let always_on_top = args.always_on_top;
+    let no_spawn = args.no_spawn;
+    let no_tray = args.no_tray;
+    let no_global_hotkeys = args.no_global_hotkeys;
+    let hotkeys = Settings::load_from(&Paths::resolve()).hotkeys;
 
-    let spawned_daemon = if !args.no_spawn && !socket_connectable(&socket) {
-        let child = spawn_daemon(&socket);
+    let spawned_daemon = if !no_spawn && !socket_connectable(&socket) {
+        let child = SpawnedDaemon::spawn(&socket);
         if child.is_none() {
             tracing::warn!(
                 socket = %socket.display(),
@@ -59,13 +75,15 @@ fn main() {
 
     let shared: SharedModel = Arc::new(Mutex::new(Model::default()));
     let (command_tx, command_rx) = mpsc::channel::<UiCommand>();
+    let (window_tx, window_rx) = mpsc::channel::<WindowAction>();
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Rump")
         .with_app_id("rump")
+        .with_icon(Arc::new(tray::window_icon()))
         .with_position([24.0, 40.0])
-        .with_inner_size([380.0, 720.0])
-        .with_min_inner_size([320.0, 64.0]);
+        .with_inner_size([340.0, 620.0])
+        .with_min_inner_size([300.0, 64.0]);
     if always_on_top {
         viewport = viewport.with_always_on_top();
     }
@@ -79,7 +97,25 @@ fn main() {
         native_options,
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
-            spawn_event_thread(socket.clone(), shared.clone(), ctx.clone());
+            let tray_handle = if no_tray {
+                None
+            } else {
+                spawn_tray(
+                    shared.clone(),
+                    command_tx.clone(),
+                    window_tx.clone(),
+                    ctx.clone(),
+                )
+            };
+            if !no_global_hotkeys {
+                spawn_global_hotkeys(
+                    hotkeys.clone(),
+                    shared.clone(),
+                    command_tx.clone(),
+                    ctx.clone(),
+                );
+            }
+            spawn_event_thread(socket.clone(), shared.clone(), ctx.clone(), tray_handle);
             spawn_command_thread(socket.clone(), command_rx, shared.clone(), ctx);
             Ok(Box::new(RumpApp::new(
                 cc,
@@ -87,6 +123,8 @@ fn main() {
                 shared,
                 command_tx,
                 spawned_daemon,
+                window_rx,
+                hotkeys,
             )))
         }),
     );
