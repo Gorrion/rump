@@ -1,6 +1,9 @@
 mod app;
+mod brand;
+mod desktop;
 mod hotkeys;
 mod icons;
+mod prefs;
 mod state;
 mod theme;
 mod tray;
@@ -53,6 +56,7 @@ fn init_tracing() {
 fn main() {
     init_tracing();
     let args = Args::parse();
+    desktop::ensure_desktop_entry();
     let socket = args.socket.unwrap_or_else(default_socket_path);
     let always_on_top = args.always_on_top;
     let no_spawn = args.no_spawn;
@@ -80,9 +84,9 @@ fn main() {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Rump")
         .with_app_id("rump")
-        .with_icon(Arc::new(tray::window_icon()))
+        .with_icon(Arc::new(brand::window_icon()))
         .with_position([24.0, 40.0])
-        .with_inner_size([340.0, 620.0])
+        .with_inner_size([340.0, 700.0])
         .with_min_inner_size([300.0, 64.0]);
     if always_on_top {
         viewport = viewport.with_always_on_top();

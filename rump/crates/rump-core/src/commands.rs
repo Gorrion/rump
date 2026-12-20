@@ -167,11 +167,19 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
             to_json(&response)
         }
         "liked" | "myloved" | "my_loved" => {
-            engine.liked().await?;
+            if params.bool("autoplay", true) {
+                engine.liked().await?;
+            } else {
+                engine.load_liked().await?;
+            }
             to_json(&engine.snapshot())
         }
         "mywave" | "my_wave" | "setMywave" => {
-            engine.mywave().await?;
+            if params.bool("autoplay", true) {
+                engine.mywave().await?;
+            } else {
+                engine.load_mywave().await?;
+            }
             to_json(&engine.snapshot())
         }
         "radio" | "setRotor" | "station" => {
@@ -207,7 +215,11 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
             let kind = params
                 .id_str("kind")
                 .ok_or_else(|| RumpError::Invalid("missing parameter 'kind'".into()))?;
-            engine.playlist(&uid, &kind).await?;
+            if params.bool("autoplay", true) {
+                engine.playlist(&uid, &kind).await?;
+            } else {
+                engine.load_playlist(&uid, &kind).await?;
+            }
             to_json(&engine.snapshot())
         }
         "playlists" | "user_playlists" => to_json(&engine.user_playlists().await?),
@@ -404,5 +416,13 @@ mod tests {
             params.required_paths().expect("paths"),
             vec![PathBuf::from("/a.mp3")]
         );
+    }
+
+    #[test]
+    fn autoplay_param_defaults_to_true() {
+        let empty = json!({});
+        assert!(Params::new(&empty).bool("autoplay", true));
+        let disabled = json!({"autoplay": false});
+        assert!(!Params::new(&disabled).bool("autoplay", true));
     }
 }

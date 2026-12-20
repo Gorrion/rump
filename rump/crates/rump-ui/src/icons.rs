@@ -16,6 +16,7 @@ pub enum Icon {
     Heart,
     HeartBroken,
     Search,
+    Refresh,
     Close,
     Hide,
 }
@@ -112,6 +113,20 @@ pub fn paint_icon(
             painter.circle_stroke(p(-0.06, -0.06), 0.20 * s, Stroke::new(lw, color));
             line((0.09, 0.09), (0.27, 0.27));
         }
+        Icon::Refresh => {
+            let radius = 0.21;
+            let start = -30.0_f32.to_radians();
+            let end = 270.0_f32.to_radians();
+            let steps = 24;
+            let pts: Vec<Pos2> = (0..=steps)
+                .map(|step| {
+                    let angle = start + (end - start) * (step as f32 / steps as f32);
+                    p(radius * angle.cos(), radius * angle.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, Stroke::new(lw, color)));
+            poly(&[(0.11, -0.21), (-0.03, -0.30), (-0.03, -0.12)]);
+        }
         Icon::Close => {
             line((-0.22, -0.22), (0.22, 0.22));
             line((-0.22, 0.22), (0.22, -0.22));
@@ -157,15 +172,16 @@ impl<'a> IconButton<'a> {
 
 impl Widget for IconButton<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        let sense = if self.enabled {
+        let sense = if self.enabled && ui.is_enabled() {
             Sense::click()
         } else {
             Sense::hover()
         };
         let (rect, response) = ui.allocate_exact_size(self.size, sense);
-        let hovered = self.enabled && response.hovered();
-        let pressed = self.enabled && response.is_pointer_button_down_on();
-        let fill = if !self.enabled {
+        let enabled = self.enabled && ui.is_enabled();
+        let hovered = enabled && response.hovered();
+        let pressed = enabled && response.is_pointer_button_down_on();
+        let fill = if !enabled {
             BUTTON_DISABLED
         } else if pressed {
             BUTTON_DOWN
@@ -187,7 +203,7 @@ impl Widget for IconButton<'_> {
         } else {
             (BEVEL_LIGHT, BEVEL_DARK)
         };
-        let (light, dark) = if self.enabled {
+        let (light, dark) = if self.enabled && ui.is_enabled() {
             (light, dark)
         } else {
             (CARD_STROKE, CARD_STROKE)
@@ -200,7 +216,7 @@ impl Widget for IconButton<'_> {
         bevel(inner.left_bottom(), inner.right_bottom(), dark);
         bevel(inner.right_top(), inner.right_bottom(), dark);
 
-        let icon_color = if !self.enabled {
+        let icon_color = if !self.enabled || !ui.is_enabled() {
             DISABLED_COLOR
         } else if self.active && !pressed {
             LCD_GREEN
@@ -211,7 +227,7 @@ impl Widget for IconButton<'_> {
         let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
         paint_icon(painter, icon_rect, self.icon, icon_color, fill);
 
-        let response = if self.enabled {
+        let response = if self.enabled && ui.is_enabled() {
             response.on_hover_cursor(CursorIcon::PointingHand)
         } else {
             response

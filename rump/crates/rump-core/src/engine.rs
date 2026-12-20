@@ -349,15 +349,27 @@ impl Engine {
     }
 
     pub async fn liked(&self) -> Result<()> {
-        self.inner.start_liked().await
+        self.inner.start_liked(true).await
+    }
+
+    pub async fn load_liked(&self) -> Result<()> {
+        self.inner.start_liked(false).await
     }
 
     pub async fn mywave(&self) -> Result<()> {
-        self.inner.start_radio(MY_WAVE_STATION, "mywave", 25).await
+        self.inner
+            .start_radio(MY_WAVE_STATION, "mywave", 25, true)
+            .await
+    }
+
+    pub async fn load_mywave(&self) -> Result<()> {
+        self.inner
+            .start_radio(MY_WAVE_STATION, "mywave", 25, false)
+            .await
     }
 
     pub async fn radio(&self, station_id: &str) -> Result<()> {
-        self.inner.start_radio(station_id, "radio", 15).await
+        self.inner.start_radio(station_id, "radio", 15, true).await
     }
 
     pub async fn stations(&self) -> Result<Vec<Station>> {
@@ -385,13 +397,15 @@ impl Engine {
     }
 
     pub async fn playlist(&self, uid: &str, kind: &str) -> Result<()> {
-        let tracks = self.inner.yandex.fetch_playlist_tracks(uid, kind).await?;
-        if tracks.is_empty() {
-            return Err(RumpError::NotFound("playlist is empty".into()));
-        }
+        let tracks = self.inner.playlist_tracks(uid, kind).await?;
         self.inner
             .play_tracks(tracks, Some(0), Some("playlist".into()))
             .await
+    }
+
+    pub async fn load_playlist(&self, uid: &str, kind: &str) -> Result<()> {
+        let tracks = self.inner.playlist_tracks(uid, kind).await?;
+        self.inner.load_tracks(tracks, "playlist")
     }
 
     pub async fn user_playlists(&self) -> Result<Vec<PlaylistSummary>> {
@@ -904,14 +918,41 @@ impl Inner {
             return Err(RumpError::Invalid("no tracks to play".into()));
         }
         let start_index = start.unwrap_or(0).min(tracks.len() - 1);
-        {
-            let mut state = self.lock_state();
-            state.radio_generation = state.radio_generation.wrapping_add(1);
-            state.queue.set(tracks, Some(start_index));
-            state.source = source;
-        }
+        self.replace_queue(tracks, start_index, source);
         self.emit_queue();
         self.load_and_play(start_index).await
+    }
+
+    /// Replaces the queue without starting playback.
+    fn load_tracks(&self, tracks: Vec<Track>, source: &str) -> Result<()> {
+        if tracks.is_empty() {
+            return Err(RumpError::Invalid("no tracks to load".into()));
+        }
+        self.replace_queue(tracks, 0, Some(source.to_string()));
+        let stopped = {
+            let mut state = self.lock_state();
+            state.error = None;
+            if state.status == PlaybackStatus::Stopped {
+                state.current = None;
+                true
+            } else {
+                false
+            }
+        };
+        if stopped {
+            self.progress.reset();
+            self.tap.reset();
+        }
+        self.emit_queue();
+        self.emit_state();
+        Ok(())
+    }
+
+    fn replace_queue(&self, tracks: Vec<Track>, start_index: usize, source: Option<String>) {
+        let mut state = self.lock_state();
+        state.radio_generation = state.radio_generation.wrapping_add(1);
+        state.queue.set(tracks, Some(start_index));
+        state.source = source;
     }
 
     fn append_tracks(&self, tracks: Vec<Track>) -> Result<usize> {
@@ -939,13 +980,25 @@ impl Inner {
         Ok(())
     }
 
-    async fn start_liked(&self) -> Result<()> {
+    async fn playlist_tracks(&self, uid: &str, kind: &str) -> Result<Vec<Track>> {
+        let tracks = self.yandex.fetch_playlist_tracks(uid, kind).await?;
+        if tracks.is_empty() {
+            return Err(RumpError::NotFound("playlist is empty".into()));
+        }
+        Ok(tracks)
+    }
+
+    async fn start_liked(&self, autoplay: bool) -> Result<()> {
         let tracks = self.yandex.fetch_liked_tracks().await?;
         if tracks.is_empty() {
             return Err(RumpError::NotFound("no liked tracks found".into()));
         }
-        self.play_tracks(tracks, Some(0), Some("liked".into()))
-            .await
+        if autoplay {
+            self.play_tracks(tracks, Some(0), Some("liked".into()))
+                .await
+        } else {
+            self.load_tracks(tracks, "liked")
+        }
     }
 
     async fn start_radio(
@@ -953,6 +1006,7 @@ impl Inner {
         station_id: &str,
         source: &str,
         batches: usize,
+        autoplay: bool,
     ) -> Result<()> {
         self.yandex.send_radio_started(station_id).await?;
         let first = self.yandex.fetch_radio_batch(station_id, None).await?;
@@ -962,8 +1016,12 @@ impl Inner {
             ));
         }
         let last_id = first.last().and_then(yandex_id_of);
-        self.play_tracks(first, Some(0), Some(source.to_string()))
-            .await?;
+        if autoplay {
+            self.play_tracks(first, Some(0), Some(source.to_string()))
+                .await?;
+        } else {
+            self.load_tracks(first, source)?;
+        }
 
         let generation = self.lock_state().radio_generation;
         let inner = self.clone();
@@ -1035,5 +1093,59 @@ fn yandex_id_of(track: &Track) -> Option<String> {
     match &track.source {
         TrackSource::Yandex { track_id } => Some(track_id.clone()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn local_track(n: usize) -> Track {
+        Track {
+            id: format!("t{n}"),
+            title: format!("Track {n}"),
+            artists: vec![],
+            album: None,
+            duration_ms: 0,
+            cover_url: None,
+            source: TrackSource::Local {
+                path: PathBuf::from(format!("/tmp/{n}.mp3")),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn load_tracks_populates_queue_without_playback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut options = EngineOptions::new(Paths::with_base(dir.path()));
+        options.force_null_audio = true;
+        let engine = Engine::new(options).await.expect("engine");
+
+        let generation = {
+            let mut state = lock(&engine.inner.state);
+            state.error = Some("stale error".into());
+            state.current = Some(local_track(9));
+            state.radio_generation
+        };
+
+        engine
+            .inner
+            .load_tracks(vec![local_track(1), local_track(2)], "playlist")
+            .expect("load_tracks");
+
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.status, PlaybackStatus::Stopped);
+        assert!(snapshot.track.is_none());
+        assert_eq!(snapshot.error, None);
+        assert_eq!(snapshot.source.as_deref(), Some("playlist"));
+        assert_eq!(snapshot.queue_index, Some(0));
+        assert_eq!(snapshot.queue_len, 2);
+        assert_eq!(
+            lock(&engine.inner.state).radio_generation,
+            generation.wrapping_add(1)
+        );
+        assert!(engine.inner.load_tracks(Vec::new(), "liked").is_err());
+
+        engine.shutdown().await;
     }
 }

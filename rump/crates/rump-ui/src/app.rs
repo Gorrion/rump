@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32};
+use eframe::egui::{self, AtomExt as _, Color32};
 use rump_core::util::format_duration;
 use rump_core::{
     HistoryEntry, HotkeysSettings, MessageLevel, PlaybackStatus, PlayerSnapshot, PlaylistSummary,
@@ -14,20 +14,20 @@ use serde_json::{Value, json};
 
 use crate::hotkeys::{self, HotkeyAction, IN_APP_HOTKEYS};
 use crate::icons::{Icon, IconButton};
+use crate::prefs::{SelectedPlaylist, UiState};
 use crate::state::{
     Notice, Reply, SharedModel, SpawnedDaemon, UiCommand, Versions, lock_model, open_in_browser,
 };
 use crate::theme::*;
 use crate::tray::WindowAction;
 
-const WINDOW_WIDTH: f32 = 340.0;
-const MIN_WINDOW_WIDTH: f32 = 300.0;
-const MIN_WINDOW_HEIGHT: f32 = 64.0;
 const PANEL_MARGIN: f32 = 6.0;
-const PLAYLIST_HEIGHT: f32 = 132.0;
 const MIN_PLAYLIST_HEIGHT: f32 = 132.0;
-const MAX_PLAYLIST_HEIGHT: f32 = 600.0;
 const VIZ_HEIGHT: f32 = 120.0;
+const VIZ_FRAME_ESTIMATE: f32 = 154.0;
+const MIN_VIZ_HEIGHT: f32 = 48.0;
+const MAX_VIZ_HEIGHT: f32 = 320.0;
+const PLAYLIST_GAP: f32 = 6.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -40,16 +40,6 @@ enum Tab {
 enum Service {
     Yandex,
     Local,
-}
-
-enum PlaylistPick {
-    MyWave,
-    Liked,
-    User {
-        uid: String,
-        kind: String,
-        title: String,
-    },
 }
 
 pub struct RumpApp {
@@ -69,7 +59,8 @@ pub struct RumpApp {
 
     tab: Tab,
     service: Service,
-    playlist_height: f32,
+    viz_height: f32,
+    last_viz_frame_height: f32,
     search_query: String,
     searching: bool,
     search_results: Option<SearchResponse>,
@@ -79,7 +70,11 @@ pub struct RumpApp {
     playlists: Vec<PlaylistSummary>,
     playlists_rx: Option<Receiver<Reply>>,
     playlists_loaded: bool,
-    selected_playlist_title: Option<String>,
+    selected_playlist: Option<SelectedPlaylist>,
+    playlist_filter: String,
+    ui_state: UiState,
+    ui_state_path: PathBuf,
+    restore_pending: bool,
     yandex_configured_seen: bool,
 
     login_rx: Option<Receiver<Reply>>,
@@ -91,7 +86,6 @@ pub struct RumpApp {
     show_controls: bool,
     show_playlist: bool,
     show_viz: bool,
-    last_window_height: f32,
 
     window_rx: Receiver<WindowAction>,
     window_visible: bool,
@@ -110,6 +104,10 @@ impl RumpApp {
         hotkeys: HotkeysSettings,
     ) -> Self {
         apply_visuals(&cc.egui_ctx);
+        let ui_state_path = UiState::path();
+        let ui_state = UiState::load(&ui_state_path);
+        let selected_playlist = ui_state.last_playlist.clone();
+        let restore_pending = selected_playlist.is_some();
         Self {
             socket,
             shared,
@@ -125,7 +123,8 @@ impl RumpApp {
             notices: VecDeque::new(),
             tab: Tab::Queue,
             service: Service::Yandex,
-            playlist_height: PLAYLIST_HEIGHT,
+            viz_height: VIZ_HEIGHT,
+            last_viz_frame_height: VIZ_FRAME_ESTIMATE,
             search_query: String::new(),
             searching: false,
             search_results: None,
@@ -134,7 +133,11 @@ impl RumpApp {
             playlists: Vec::new(),
             playlists_rx: None,
             playlists_loaded: false,
-            selected_playlist_title: None,
+            selected_playlist,
+            playlist_filter: String::new(),
+            ui_state,
+            ui_state_path,
+            restore_pending,
             yandex_configured_seen: false,
             login_rx: None,
             login_prompt: false,
@@ -144,7 +147,6 @@ impl RumpApp {
             show_controls: true,
             show_playlist: true,
             show_viz: true,
-            last_window_height: 0.0,
             window_rx,
             window_visible: true,
             hotkeys,
@@ -234,6 +236,9 @@ impl RumpApp {
         if yandex && !self.playlists_loaded && self.playlists_rx.is_none() {
             self.fetch_playlists();
         }
+        if self.connected && yandex && self.restore_pending {
+            self.restore_last_playlist();
+        }
 
         self.poll_login_reply();
     }
@@ -242,7 +247,6 @@ impl RumpApp {
         self.playlists.clear();
         self.playlists_rx = None;
         self.playlists_loaded = false;
-        self.selected_playlist_title = None;
     }
 
     fn fetch_playlists(&mut self) {
@@ -297,16 +301,56 @@ impl RumpApp {
         match self.snapshot.source.as_deref() {
             Some("mywave") => "My Wave".to_string(),
             Some("liked") => "Liked".to_string(),
+            Some("playlist") => self
+                .selected_playlist
+                .as_ref()
+                .map(|playlist| playlist.title().to_string())
+                .unwrap_or_else(|| "Playlist".to_string()),
             _ => self
-                .selected_playlist_title
-                .clone()
+                .selected_playlist
+                .as_ref()
+                .map(|playlist| playlist.title().to_string())
                 .unwrap_or_else(|| "My Wave".to_string()),
+        }
+    }
+
+    fn restore_last_playlist(&mut self) {
+        self.restore_pending = false;
+        if let Some(playlist) = self.selected_playlist.clone() {
+            self.send_playlist_command(&playlist, false);
+        }
+    }
+
+    fn select_playlist(&mut self, playlist: SelectedPlaylist) {
+        self.selected_playlist = Some(playlist.clone());
+        self.restore_pending = false;
+        self.ui_state
+            .set_last_playlist(&self.ui_state_path, Some(playlist.clone()));
+        self.send_playlist_command(&playlist, true);
+    }
+
+    fn send_playlist_command(&self, playlist: &SelectedPlaylist, autoplay: bool) {
+        match playlist {
+            SelectedPlaylist::MyWave => {
+                send_cmd(&self.command_tx, "mywave", json!({ "autoplay": autoplay }))
+            }
+            SelectedPlaylist::Liked => {
+                send_cmd(&self.command_tx, "liked", json!({ "autoplay": autoplay }))
+            }
+            SelectedPlaylist::User { uid, kind, .. } => send_cmd(
+                &self.command_tx,
+                "playlist",
+                json!({ "uid": uid, "kind": kind, "autoplay": autoplay }),
+            ),
         }
     }
 
     fn logout_yandex(&mut self) {
         self.reset_playlists();
         self.playlists_loaded = true;
+        self.selected_playlist = None;
+        self.restore_pending = false;
+        self.ui_state.set_last_playlist(&self.ui_state_path, None);
         send_cmd(&self.command_tx, "auth_clear", json!({}));
     }
 
@@ -403,6 +447,9 @@ impl RumpApp {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
             ui.spacing_mut().button_padding = egui::vec2(5.0, 2.0);
             ui.horizontal(|ui| {
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                crate::brand::paint_app_icon(ui.painter(), icon_rect);
                 ui.label(
                     egui::RichText::new("RUMP")
                         .strong()
@@ -529,39 +576,25 @@ impl RumpApp {
             } else {
                 ERROR_COLOR
             };
-            let (_, hide) = widget_frame(ui, "RUMP PLAYER", Some(led), |ui| self.controls_ui(ui));
+            let (_, hide, _) =
+                widget_frame(ui, "RUMP PLAYER", Some(led), |ui| self.controls_ui(ui));
             if hide {
                 self.show_controls = false;
             }
         }
         if self.show_playlist {
-            let (_, hide) = widget_frame(ui, "PLAYLIST", None, |ui| self.playlist_ui(ui));
+            let (_, hide, _) = widget_frame(ui, "PLAYLIST", None, |ui| self.playlist_ui(ui));
             if hide {
                 self.show_playlist = false;
             }
         }
         if self.show_viz {
-            let (_, hide) = widget_frame(ui, "VISUALIZER", None, |ui| self.viz_ui(ui));
+            let (_, hide, rect) = widget_frame(ui, "VISUALIZER", None, |ui| self.viz_ui(ui));
+            self.last_viz_frame_height = rect.height();
             if hide {
                 self.show_viz = false;
             }
         }
-    }
-
-    fn sync_window_height(&mut self, ctx: &egui::Context, content_height: f32) {
-        let height = content_height.max(MIN_WINDOW_HEIGHT);
-        if (height - self.last_window_height).abs() < 0.5 {
-            return;
-        }
-        let width = ctx.input(|input| {
-            input
-                .viewport()
-                .inner_rect
-                .map_or(WINDOW_WIDTH, |rect| rect.width())
-        });
-        let width = width.max(MIN_WINDOW_WIDTH);
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
-        self.last_window_height = height;
     }
 
     fn lcd_ui(&self, ui: &mut egui::Ui) {
@@ -610,16 +643,16 @@ impl RumpApp {
                 painter.text(
                     egui::pos2(right_x, rect.top() + 6.0),
                     egui::Align2::LEFT_TOP,
-                    truncate(&track.title, max_chars),
-                    egui::FontId::monospace(11.5),
-                    LCD_GREEN,
+                    truncate(&track.artist_line(), max_chars),
+                    egui::FontId::monospace(10.0),
+                    LCD_DIM,
                 );
                 painter.text(
                     egui::pos2(right_x, rect.top() + 23.0),
                     egui::Align2::LEFT_TOP,
-                    truncate(&track.artist_line(), max_chars),
-                    egui::FontId::monospace(10.0),
-                    LCD_DIM,
+                    truncate(&track.title, max_chars),
+                    egui::FontId::monospace(11.5),
+                    LCD_GREEN,
                 );
             }
             None => {
@@ -822,7 +855,14 @@ impl RumpApp {
         ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
         ui.spacing_mut().button_padding = egui::vec2(5.0, 2.0);
         let width = ui.available_width();
-        let height = self.playlist_height;
+        let show_grip = self.show_viz;
+        let grip_height = if show_grip { 8.0 } else { 0.0 };
+        let reserved = if show_grip {
+            PLAYLIST_GAP + self.last_viz_frame_height
+        } else {
+            0.0
+        };
+        let height = (ui.available_height() - reserved).max(MIN_PLAYLIST_HEIGHT);
         ui.allocate_ui_with_layout(
             egui::vec2(width, height),
             egui::Layout::top_down(egui::Align::Min),
@@ -883,7 +923,6 @@ impl RumpApp {
                     }
                 });
                 ui.separator();
-                let grip_height = 8.0;
                 let spacing = ui.spacing().item_spacing.y;
                 let content_height = (ui.available_height() - grip_height - spacing).max(16.0);
                 let content_width = ui.available_width();
@@ -900,7 +939,9 @@ impl RumpApp {
                         }
                     },
                 );
-                self.playlist_resize_grip_ui(ui, grip_height);
+                if show_grip {
+                    self.playlist_resize_grip_ui(ui, grip_height);
+                }
             },
         );
     }
@@ -977,95 +1018,132 @@ impl RumpApp {
     fn yandex_playlist_picker_ui(&mut self, ui: &mut egui::Ui, configured: bool) {
         let title = self.yandex_playlist_title();
         let playlists = self.playlists.clone();
-        let selected_title = self.selected_playlist_title.clone();
+        let selected = self.selected_playlist.clone();
         let source = self.snapshot.source.clone();
         let loading = self.playlists_rx.is_some();
-        let mut pick: Option<PlaylistPick> = None;
+        let mut filter = self.playlist_filter.clone();
+        let mut pick: Option<SelectedPlaylist> = None;
         let mut refresh_clicked = false;
         ui.add_enabled_ui(configured, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.spacing_mut().button_padding = egui::vec2(4.0, 1.5);
-                let refresh_width = 54.0;
+                let refresh_width = 24.0;
                 let combo_width = (ui.available_width() - refresh_width - 4.0).max(80.0);
                 egui::ComboBox::from_id_salt("yandex_playlist")
                     .width(combo_width)
                     .truncate()
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .selected_text(egui::RichText::new(truncate(&title, 30)).size(10.5))
                     .show_ui(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        let mywave_selected = title == "My Wave";
-                        if ui
-                            .selectable_label(
-                                mywave_selected,
-                                egui::RichText::new("My Wave").size(10.5),
-                            )
-                            .clicked()
-                        {
-                            pick = Some(PlaylistPick::MyWave);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut filter)
+                                .hint_text("Filter playlists")
+                                .desired_width((combo_width - 12.0).max(96.0))
+                                .font(egui::TextStyle::Small),
+                        );
+                        ui.add_space(2.0);
+                        let query = filter.trim().to_lowercase();
+                        let mut primary_shown = false;
+
+                        if playlist_matches("My Wave", &query) {
+                            primary_shown = true;
+                            let mywave_selected = title == "My Wave";
+                            if ui
+                                .selectable_label(
+                                    mywave_selected,
+                                    egui::RichText::new("My Wave").size(10.5),
+                                )
+                                .clicked()
+                            {
+                                pick = Some(SelectedPlaylist::MyWave);
+                                ui.close();
+                            }
                         }
-                        let liked_selected = title == "Liked";
-                        if ui
-                            .selectable_label(
-                                liked_selected,
-                                egui::RichText::new("Liked").size(10.5),
-                            )
-                            .clicked()
-                        {
-                            pick = Some(PlaylistPick::Liked);
+                        if playlist_matches("Liked", &query) {
+                            primary_shown = true;
+                            let liked_selected = title == "Liked";
+                            if ui
+                                .selectable_label(
+                                    liked_selected,
+                                    egui::RichText::new("Liked").size(10.5),
+                                )
+                                .clicked()
+                            {
+                                pick = Some(SelectedPlaylist::Liked);
+                                ui.close();
+                            }
                         }
-                        if !playlists.is_empty() {
-                            ui.separator();
-                            for playlist in &playlists {
-                                let selected = source.as_deref() == Some("playlist")
-                                    && selected_title.as_deref() == Some(playlist.title.as_str());
+
+                        let matching: Vec<&PlaylistSummary> = playlists
+                            .iter()
+                            .filter(|playlist| playlist_matches(&playlist.title, &query))
+                            .collect();
+                        if !matching.is_empty() {
+                            if primary_shown {
+                                ui.separator();
+                            }
+                            for playlist in matching {
+                                let selected_user =
+                                    selected.as_ref().is_some_and(|pick| match pick {
+                                        SelectedPlaylist::User { uid, kind, .. } => {
+                                            uid == &playlist.uid && kind == &playlist.kind
+                                        }
+                                        _ => false,
+                                    }) || (source.as_deref() == Some("playlist")
+                                        && title == playlist.title);
                                 if ui
                                     .selectable_label(
-                                        selected,
+                                        selected_user,
                                         egui::RichText::new(truncate(&playlist.title, 34))
                                             .size(10.5),
                                     )
                                     .clicked()
                                 {
-                                    pick = Some(PlaylistPick::User {
+                                    pick = Some(SelectedPlaylist::User {
                                         uid: playlist.uid.clone(),
                                         kind: playlist.kind.clone(),
                                         title: playlist.title.clone(),
                                     });
+                                    ui.close();
                                 }
                             }
-                        }
-                        if playlists.is_empty() {
-                            let text = if loading {
-                                "Loading playlists..."
-                            } else {
-                                "No user playlists"
-                            };
-                            ui.label(egui::RichText::new(text).weak().size(10.0));
+                        } else if loading && playlists.is_empty() {
+                            if primary_shown {
+                                ui.separator();
+                            }
+                            ui.label(
+                                egui::RichText::new("Loading playlists...")
+                                    .weak()
+                                    .size(10.0),
+                            );
+                        } else if playlists.is_empty() && query.is_empty() {
+                            if primary_shown {
+                                ui.separator();
+                            }
+                            ui.label(egui::RichText::new("No user playlists").weak().size(10.0));
+                        } else if !primary_shown {
+                            ui.label(
+                                egui::RichText::new("No matching playlists")
+                                    .weak()
+                                    .size(10.0),
+                            );
                         }
                     });
                 refresh_clicked = ui
-                    .add_enabled(
-                        !loading,
-                        egui::Button::new(egui::RichText::new("Refresh").size(10.0)).small(),
+                    .add(
+                        IconButton::new(Icon::Refresh, egui::vec2(24.0, 18.0))
+                            .enabled(!loading)
+                            .tooltip("Reload Yandex playlists"),
                     )
-                    .on_hover_text("Reload Yandex playlists")
                     .clicked();
             });
         });
+        self.playlist_filter = filter;
         if let Some(pick) = pick {
-            match pick {
-                PlaylistPick::MyWave => send_cmd(&self.command_tx, "mywave", json!({})),
-                PlaylistPick::Liked => send_cmd(&self.command_tx, "liked", json!({})),
-                PlaylistPick::User { uid, kind, title } => {
-                    self.selected_playlist_title = Some(title);
-                    send_cmd(
-                        &self.command_tx,
-                        "playlist",
-                        json!({ "uid": uid, "kind": kind }),
-                    );
-                }
-            }
+            self.playlist_filter.clear();
+            self.select_playlist(pick);
         }
         if refresh_clicked {
             self.fetch_playlists();
@@ -1078,11 +1156,10 @@ impl RumpApp {
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
         let response = response.on_hover_cursor(egui::CursorIcon::ResizeVertical);
         if response.double_clicked() {
-            self.playlist_height = PLAYLIST_HEIGHT;
+            self.viz_height = VIZ_HEIGHT;
         } else if response.dragged() {
             let delta = ui.input(|input| input.pointer.delta().y);
-            self.playlist_height =
-                (self.playlist_height + delta).clamp(MIN_PLAYLIST_HEIGHT, MAX_PLAYLIST_HEIGHT);
+            self.viz_height = (self.viz_height - delta).clamp(MIN_VIZ_HEIGHT, MAX_VIZ_HEIGHT);
         }
         let color = if response.hovered() || response.dragged() {
             MUTED_COLOR
@@ -1131,20 +1208,25 @@ impl RumpApp {
                     };
                     let is_current = Some(index) == current;
                     let text = format!(
-                        "{:>3}. {} - {}",
+                        "{}. {} - {}",
                         index + 1,
-                        truncate(&track.title, 28),
-                        truncate(&track.artist_line(), 20)
+                        truncate(&track.artist_line(), 20),
+                        truncate(&track.title, 28)
                     );
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let width = (ui.available_width() - 20.0).max(120.0);
                         if ui
-                            .add_sized(
-                                [width, 18.0],
-                                egui::Button::new(egui::RichText::new(text).size(10.5))
-                                    .selected(is_current)
-                                    .small(),
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(text)
+                                        .size(10.5)
+                                        .atom_grow(true)
+                                        .atom_align(egui::Align2::LEFT_CENTER),
+                                )
+                                .min_size(egui::vec2(width, 18.0))
+                                .selected(is_current)
+                                .small(),
                             )
                             .clicked()
                         {
@@ -1261,8 +1343,8 @@ impl RumpApp {
                         for track in &response.local {
                             let label = format!(
                                 "{} - {}",
-                                truncate(&track.title, 32),
-                                truncate(&track.artist_line(), 20)
+                                truncate(&track.artist_line(), 20),
+                                truncate(&track.title, 32)
                             );
                             if ui
                                 .add(
@@ -1311,8 +1393,8 @@ impl RumpApp {
                     };
                     let label = format!(
                         "{} - {}",
-                        truncate(&entry.track.title, 30),
-                        truncate(&entry.track.artist_line(), 20)
+                        truncate(&entry.track.artist_line(), 20),
+                        truncate(&entry.track.title, 30)
                     );
                     if ui
                         .add(
@@ -1333,7 +1415,7 @@ impl RumpApp {
     }
 
     fn viz_ui(&mut self, ui: &mut egui::Ui) {
-        let size = egui::vec2(ui.available_width(), VIZ_HEIGHT);
+        let size = egui::vec2(ui.available_width(), self.viz_height);
         let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
         let rect = response.rect;
         painter.rect_filled(rect, 2.0, LCD_BG);
@@ -1414,7 +1496,7 @@ fn widget_frame<R>(
     title: &str,
     led: Option<Color32>,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
-) -> (R, bool) {
+) -> (R, bool, egui::Rect) {
     let mut hide = false;
     let frame = egui::Frame::new()
         .fill(CARD_FILL)
@@ -1449,7 +1531,7 @@ fn widget_frame<R>(
         add_contents(ui)
     });
     paint_bevel(ui, inner.response.rect);
-    (inner.inner, hide)
+    (inner.inner, hide, inner.response.rect)
 }
 
 fn paint_bevel(ui: &egui::Ui, rect: egui::Rect) {
@@ -1518,7 +1600,7 @@ impl eframe::App for RumpApp {
         }
         self.apply_window_actions(&ctx);
         let panel_frame = egui::Frame::new().inner_margin(PANEL_MARGIN);
-        let content_height = egui::CentralPanel::default()
+        egui::CentralPanel::default()
             .frame(panel_frame)
             .show(ui, |ui| {
                 ui.vertical(|ui| {
@@ -1526,13 +1608,8 @@ impl eframe::App for RumpApp {
                     ui.take_available_width();
                     self.toolbar_ui(ui);
                     self.widgets_ui(ui);
-                    ui.min_rect().height()
-                })
-                .inner
-            })
-            .inner
-            + 2.0 * PANEL_MARGIN;
-        self.sync_window_height(&ctx, content_height);
+                });
+            });
         ctx.request_repaint_after(Duration::from_millis(60));
     }
 }
@@ -1552,6 +1629,10 @@ fn send_cmd(tx: &Sender<UiCommand>, action: &str, params: Value) {
     });
 }
 
+fn playlist_matches(title: &str, query_lower: &str) -> bool {
+    query_lower.is_empty() || title.to_lowercase().contains(query_lower)
+}
+
 fn truncate(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
@@ -1559,4 +1640,18 @@ fn truncate(text: &str, max_chars: usize) -> String {
     let mut truncated: String = text.chars().take(max_chars.saturating_sub(3)).collect();
     truncated.push_str("...");
     truncated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playlist_filter_matches_case_insensitively() {
+        assert!(playlist_matches("Road Trip", ""));
+        assert!(playlist_matches("Road Trip", "road"));
+        assert!(playlist_matches("Road Trip", "trip"));
+        assert!(!playlist_matches("Road Trip", "jazz"));
+        assert!(playlist_matches("Любимое", "люб"));
+    }
 }

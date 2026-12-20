@@ -5,9 +5,10 @@ use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{StandardItem, SubMenu};
 use ksni::{Category, Icon, MenuItem, Orientation, ToolTip, Tray};
 use rump_core::util::format_duration;
-use rump_core::{PlaybackStatus, RepeatMode};
+use rump_core::{PlaybackStatus, RepeatMode, TrackSource};
 use serde_json::{Value, json};
 
+use crate::brand::render_icon_argb;
 use crate::state::{SharedModel, UiCommand, lock_model};
 
 const ICON_SIZES: [i32; 4] = [22, 32, 48, 64];
@@ -33,6 +34,7 @@ pub struct RumpTray {
     volume: u8,
     repeat: RepeatMode,
     connected: bool,
+    can_rate: bool,
     playing_icons: Vec<Icon>,
     idle_icons: Vec<Icon>,
 }
@@ -57,6 +59,7 @@ impl RumpTray {
             volume: 0,
             repeat: RepeatMode::Off,
             connected: false,
+            can_rate: false,
             playing_icons: build_icons(true),
             idle_icons: build_icons(false),
         };
@@ -73,6 +76,11 @@ impl RumpTray {
         self.volume = model.snapshot.volume;
         self.repeat = model.snapshot.repeat;
         self.connected = model.connected;
+        self.can_rate = model.snapshot.yandex_configured
+            && matches!(
+                model.snapshot.track.as_ref().map(|track| &track.source),
+                Some(TrackSource::Yandex { .. })
+            );
         if let Some(track) = &model.snapshot.track {
             self.title = track.title.clone();
             self.subtitle = track.artist_line();
@@ -109,15 +117,28 @@ impl RumpTray {
             PlaybackStatus::Playing => "Playing",
             PlaybackStatus::Paused => "Paused",
         };
-        if self.subtitle.is_empty() {
-            format!("{} ({state})", self.title)
+        let position = if self.duration_ms > 0 {
+            format!(
+                " · {} / {}",
+                format_duration(self.position_ms),
+                format_duration(self.duration_ms)
+            )
+        } else if self.position_ms > 0 {
+            format!(" · {}", format_duration(self.position_ms))
         } else {
-            format!("{} — {} ({state})", self.title, self.subtitle)
+            String::new()
+        };
+        if self.subtitle.is_empty() {
+            format!("{} ({state}){position}", self.title)
+        } else {
+            format!("{} — {} ({state}){position}", self.subtitle, self.title)
         }
     }
 }
 
 impl Tray for RumpTray {
+    const MENU_ON_ACTIVATE: bool = true;
+
     fn id(&self) -> String {
         "rump".to_string()
     }
@@ -189,7 +210,7 @@ impl Tray for RumpTray {
             let now_playing = if self.subtitle.is_empty() {
                 self.title.clone()
             } else {
-                format!("{} — {}", self.title, self.subtitle)
+                format!("{} — {}", self.subtitle, self.title)
             };
             items.push(
                 StandardItem {
@@ -238,6 +259,26 @@ impl Tray for RumpTray {
                 label: "Stop".to_string(),
                 icon_name: "media-playback-stop".to_string(),
                 activate: Box::new(|tray: &mut Self| tray.send_command("stop", json!({}))),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            StandardItem {
+                label: "Like".to_string(),
+                icon_name: "favorite".to_string(),
+                enabled: self.can_rate,
+                activate: Box::new(|tray: &mut Self| tray.send_command("like", json!({}))),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            StandardItem {
+                label: "Dislike".to_string(),
+                icon_name: "face-sad".to_string(),
+                enabled: self.can_rate,
+                activate: Box::new(|tray: &mut Self| tray.send_command("dislike", json!({}))),
                 ..Default::default()
             }
             .into(),
@@ -366,21 +407,6 @@ pub fn spawn_tray(
     }
 }
 
-/// RGBA icon for the main window title bar / task switcher.
-pub fn window_icon() -> egui::IconData {
-    let size = 64;
-    let argb = render_icon_argb(size, false);
-    let mut rgba = Vec::with_capacity(argb.len());
-    for pixel in argb.chunks_exact(4) {
-        rgba.extend_from_slice(&[pixel[1], pixel[2], pixel[3], pixel[0]]);
-    }
-    egui::IconData {
-        rgba,
-        width: size as u32,
-        height: size as u32,
-    }
-}
-
 fn build_icons(playing: bool) -> Vec<Icon> {
     ICON_SIZES
         .iter()
@@ -390,80 +416,6 @@ fn build_icons(playing: bool) -> Vec<Icon> {
             data: render_icon_argb(size, playing),
         })
         .collect()
-}
-
-fn render_icon_argb(size: i32, playing: bool) -> Vec<u8> {
-    let s = size as f32;
-    let mut data = Vec::with_capacity((size * size * 4) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let mut weighted = [0.0_f32; 3];
-            let mut hits = 0.0_f32;
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let px = x as f32 + (sx as f32 + 0.5) / 4.0;
-                    let py = y as f32 + (sy as f32 + 0.5) / 4.0;
-                    if let Some((r, g, b)) = icon_sample(px, py, s, playing) {
-                        weighted[0] += r;
-                        weighted[1] += g;
-                        weighted[2] += b;
-                        hits += 1.0;
-                    }
-                }
-            }
-            if hits == 0.0 {
-                data.extend_from_slice(&[0, 0, 0, 0]);
-                continue;
-            }
-            let alpha = (hits / 16.0 * 255.0).round() as u8;
-            let r = (weighted[0] / hits).round() as u8;
-            let g = (weighted[1] / hits).round() as u8;
-            let b = (weighted[2] / hits).round() as u8;
-            // StatusNotifierItem expects ARGB32 in network byte order.
-            data.extend_from_slice(&[alpha, r, g, b]);
-        }
-    }
-    data
-}
-
-fn icon_sample(px: f32, py: f32, s: f32, playing: bool) -> Option<(f32, f32, f32)> {
-    let center = s / 2.0;
-    let half = s * 0.44;
-    let radius = s * 0.22;
-    let qx = (px - center).abs() - (half - radius);
-    let qy = (py - center).abs() - (half - radius);
-    let distance =
-        (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - radius;
-    if distance > 0.0 {
-        return None;
-    }
-    if glyph_contains(px, py, s, playing) {
-        return Some((245.0, 248.0, 255.0));
-    }
-    let t = (py / s).clamp(0.0, 1.0);
-    let r = 48.0 + (34.0 - 48.0) * t;
-    let g = 126.0 + (196.0 - 126.0) * t;
-    let b = 224.0 + (148.0 - 224.0) * t;
-    Some((r, g, b))
-}
-
-fn glyph_contains(px: f32, py: f32, s: f32, playing: bool) -> bool {
-    let nx = px / s;
-    let ny = py / s;
-    if playing {
-        let bar = |x0: f32, x1: f32| nx >= x0 && nx <= x1 && (0.30..=0.70).contains(&ny);
-        bar(0.36, 0.46) || bar(0.54, 0.64)
-    } else {
-        let (ax, ay) = (0.40_f32, 0.29_f32);
-        let (bx, by) = (0.40_f32, 0.71_f32);
-        let (cx, cy) = (0.72_f32, 0.50_f32);
-        let d1 = (nx - bx) * (ay - by) - (ax - bx) * (ny - by);
-        let d2 = (nx - cx) * (by - cy) - (bx - cx) * (ny - cy);
-        let d3 = (nx - ax) * (cy - ay) - (cx - ax) * (ny - ay);
-        let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-        let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-        !(has_neg && has_pos)
-    }
 }
 
 /// Clamp a relative seek target into `0..=duration_ms` (`0` when no track is loaded).
@@ -531,14 +483,6 @@ mod tests {
         let idle = render_icon_argb(32, false);
         let playing = render_icon_argb(32, true);
         assert_ne!(idle, playing);
-    }
-
-    #[test]
-    fn window_icon_converts_to_rgba() {
-        let icon = window_icon();
-        assert_eq!(icon.width, 64);
-        assert_eq!(icon.height, 64);
-        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
     }
 
     #[test]

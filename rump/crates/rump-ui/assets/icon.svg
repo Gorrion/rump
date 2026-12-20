@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="Rump">
+  <defs>
+    <linearGradient id="body" x1="256" y1="31" x2="256" y2="481" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#307ee0"/>
+      <stop offset="1" stop-color="#22c494"/>
+    </linearGradient>
+  </defs>
+  <rect x="30.72" y="30.72" width="450.56" height="450.56" rx="112.64" fill="url(#body)"/>
+  <polygon points="204.8,148.48 204.8,363.52 368.64,256" fill="#f5f8ff"/>
+</svg>
