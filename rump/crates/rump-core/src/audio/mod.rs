@@ -1,5 +1,6 @@
 mod alsa;
 mod decoder;
+mod equalizer;
 mod output;
 mod viz;
 mod worker;
@@ -12,10 +13,11 @@ use std::thread::JoinHandle;
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::model::Track;
+use crate::model::{EqualizerSettings, Track};
 
 pub use self::alsa::AlsaOutput;
 pub use self::decoder::{FileDecoder, probe_duration_ms};
+pub use self::equalizer::Equalizer;
 pub use self::output::{AudioOutput, NullOutput};
 pub use self::viz::{Analyzer, VizTap};
 
@@ -41,6 +43,9 @@ pub enum AudioCommand {
     },
     SetVolume {
         volume: f32,
+    },
+    SetEqualizer {
+        equalizer: EqualizerSettings,
     },
     Stop,
     Shutdown,

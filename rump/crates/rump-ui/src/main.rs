@@ -1,6 +1,7 @@
 mod app;
 mod brand;
 mod desktop;
+mod equalizer;
 mod hotkeys;
 mod icons;
 mod prefs;
@@ -17,6 +18,7 @@ use rump_core::{Paths, Settings, default_socket_path};
 
 use crate::app::RumpApp;
 use crate::hotkeys::spawn_global_hotkeys;
+use crate::prefs::UiState;
 use crate::state::{
     Model, SharedModel, SpawnedDaemon, UiCommand, socket_connectable, spawn_command_thread,
     spawn_event_thread,
@@ -81,12 +83,16 @@ fn main() {
     let (command_tx, command_rx) = mpsc::channel::<UiCommand>();
     let (window_tx, window_rx) = mpsc::channel::<WindowAction>();
 
+    // Load persisted UI state before building the viewport so the last window size is restored.
+    let ui_state = UiState::load(&UiState::path());
+    let window_size = ui_state.window_size_or_default();
+
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Rump")
         .with_app_id("rump")
         .with_icon(Arc::new(brand::window_icon()))
         .with_position([24.0, 40.0])
-        .with_inner_size([340.0, 700.0])
+        .with_inner_size(window_size)
         .with_min_inner_size([300.0, 64.0]);
     if always_on_top {
         viewport = viewport.with_always_on_top();
@@ -129,6 +135,7 @@ fn main() {
                 spawned_daemon,
                 window_rx,
                 hotkeys,
+                ui_state,
             )))
         }),
     );

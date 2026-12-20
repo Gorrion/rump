@@ -63,6 +63,14 @@ pub fn format_snapshot(snapshot: &PlayerSnapshot) -> String {
         format_duration(snapshot.duration_ms)
     ));
     out.push_str(&format!("Volume:    {}%\n", snapshot.volume));
+    out.push_str(&format!(
+        "Equalizer: {}\n",
+        if snapshot.equalizer.enabled {
+            format!("on (preamp {:+.1} dB)", snapshot.equalizer.preamp_db)
+        } else {
+            "off".to_string()
+        }
+    ));
     out.push_str(&format!("Repeat:    {}\n", snapshot.repeat.as_str()));
     let queue = match snapshot.queue_index {
         Some(index) => format!("{}/{}", index + 1, snapshot.queue_len),
@@ -143,6 +151,13 @@ pub fn format_search(response: &SearchResponse) -> String {
             SearchResultKind::Album => "album",
         };
         out.push_str(&format!("  {kind:<6} {}  [id={}]\n", item.name, item.id));
+    }
+    out.push_str("Tracks:\n");
+    if response.tracks.is_empty() {
+        out.push_str("  (no streaming matches)\n");
+    }
+    for track in &response.tracks {
+        out.push_str(&format!("  {}\n", format_track(track)));
     }
     out.push_str("Local tracks:\n");
     if response.local.is_empty() {

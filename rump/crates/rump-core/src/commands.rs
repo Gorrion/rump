@@ -5,7 +5,8 @@ use serde_json::{Map, Value, json};
 use crate::engine::Engine;
 use crate::error::{Result, RumpError};
 use crate::model::{
-    PlaybackStatus, PlayerSnapshot, RepeatMode, SearchResponse, Track, TrackSource,
+    EQUALIZER_BAND_COUNT, PlaybackStatus, PlayerSnapshot, RepeatMode, SearchResponse, Track,
+    TrackSource,
 };
 use crate::providers::yandex::auth::{TOKEN_ENV_VARS, TokenSource};
 use crate::util::encode_path_segment;
@@ -108,6 +109,42 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
             engine.set_repeat(mode)?;
             to_json(&engine.snapshot())
         }
+        "equalizer" | "eq" => {
+            let mut next = engine.equalizer();
+            let mut changed = false;
+            if let Some(enabled) = params.get("enabled").and_then(Value::as_bool) {
+                next.enabled = enabled;
+                changed = true;
+            }
+            if let Some(preamp) = params.f32("preamp_db").or_else(|| params.f32("preamp")) {
+                next.preamp_db = preamp;
+                changed = true;
+            }
+            if let Some(value) = params.get("bands") {
+                let bands = value
+                    .as_array()
+                    .ok_or_else(|| RumpError::Invalid("equalizer bands must be an array".into()))?;
+                if bands.len() != EQUALIZER_BAND_COUNT {
+                    return Err(RumpError::Invalid(format!(
+                        "equalizer expects {EQUALIZER_BAND_COUNT} band gains"
+                    )));
+                }
+                next.bands = bands
+                    .iter()
+                    .map(|value| {
+                        value
+                            .as_f64()
+                            .map(|v| v as f32)
+                            .ok_or_else(|| RumpError::Invalid("equalizer gains must be numeric".into()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                changed = true;
+            }
+            if changed {
+                engine.set_equalizer(next)?;
+            }
+            to_json(&engine.equalizer())
+        }
         "play_tracks" => {
             let tracks: Vec<Track> = params
                 .get("tracks")
@@ -207,6 +244,20 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
             engine.album(&album_id).await?;
             to_json(&engine.snapshot())
         }
+        "artist_albums" | "artistAlbums" => {
+            let artist_id = params
+                .id_str("id")
+                .or_else(|| params.id_str("artist_id"))
+                .ok_or_else(|| RumpError::Invalid("missing parameter 'id'".into()))?;
+            to_json(&engine.artist_albums(&artist_id).await?)
+        }
+        "album_tracks" | "albumTracks" => {
+            let album_id = params
+                .id_str("id")
+                .or_else(|| params.id_str("album_id"))
+                .ok_or_else(|| RumpError::Invalid("missing parameter 'id'".into()))?;
+            to_json(&engine.album_tracks(&album_id).await?)
+        }
         "playlist" | "setPlaylist" => {
             let uid = params
                 .id_str("uid")
@@ -288,6 +339,7 @@ pub fn snapshot_json(snapshot: &PlayerSnapshot) -> Value {
         "audioBackend": snapshot.audio_backend,
         "yandexConfigured": snapshot.yandex_configured,
         "httpPort": snapshot.http_port,
+        "equalizer": snapshot.equalizer,
     })
 }
 
@@ -340,6 +392,14 @@ impl<'a> Params<'a> {
 
     fn bool(&self, key: &str, default: bool) -> bool {
         self.get(key).and_then(Value::as_bool).unwrap_or(default)
+    }
+
+    fn f32(&self, key: &str) -> Option<f32> {
+        self.get(key).and_then(|value| match value {
+            Value::Number(number) => number.as_f64().map(|v| v as f32),
+            Value::String(text) => text.trim().parse::<f32>().ok(),
+            _ => None,
+        })
     }
 
     /// Accepts string ids and numeric ids (Yandex often returns numbers).

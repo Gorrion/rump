@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod client;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -24,6 +25,8 @@ use uuid::Uuid;
 const DOWNLOAD_SECRET: &str = "XGRlBW9FXlekgbPRRHuSiA";
 const RADIO_FROM: &str = "web-main-rup-radio-main";
 const TRACKS_CHUNK: usize = 100;
+const ARTIST_ALBUMS_LIMIT: usize = 100;
+const SEARCH_CATALOG_LIMIT: usize = 8;
 
 /// Station id of "My Wave" (same as yaamp).
 pub const MY_WAVE_STATION: &str = "user:onyourwave";
@@ -280,6 +283,16 @@ impl YandexProvider {
         Ok(tracks)
     }
 
+    pub async fn fetch_artist_albums(&self, artist_id: &str) -> Result<Vec<AlbumSummary>> {
+        let client = self.require_client().await?;
+        let path = YandexClient::path(
+            "/artists/{artistId}/direct-albums",
+            &[("artistId", artist_id)],
+        );
+        let value = client.get(&path).await?;
+        Ok(parse_artist_albums(&value))
+    }
+
     pub async fn fetch_playlist_tracks(&self, uid: &str, kind: &str) -> Result<Vec<Track>> {
         let client = self.require_client().await?;
         let path = YandexClient::path(
@@ -466,75 +479,34 @@ impl YandexProvider {
         }
         let client = self.require_client().await?;
         let suggest_path = format!("/search/suggest?part={}", encode_path_segment(trimmed));
-        let value = client.get(&suggest_path).await?;
-        if let Some(best) = value.get("best").filter(|v| !v.is_null()) {
-            let kind = best.get("type").and_then(Value::as_str).unwrap_or("");
-            let result = best.get("result").cloned().unwrap_or(Value::Null);
-            let id = result.get("id").and_then(value_to_string);
-            match (kind, id) {
-                ("artist", Some(id)) => {
-                    let name = result
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Unknown artist")
-                        .to_string();
-                    return Ok(vec![SearchResult {
-                        kind: SearchResultKind::Artist,
-                        id,
-                        name,
-                    }]);
-                }
-                ("album", Some(id)) => {
-                    let name = result
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Unknown album")
-                        .to_string();
-                    return Ok(vec![SearchResult {
-                        kind: SearchResultKind::Album,
-                        id,
-                        name,
-                    }]);
-                }
-                _ => {}
+        let suggest = match client.get(&suggest_path).await {
+            Ok(value) => parse_suggest_best(&value),
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "Yandex search suggest failed; continuing with full-text search"
+                );
+                None
             }
-        }
-        // Deviation from yaamp: fall back to the full-text search when suggest has no best match.
+        };
         let search_path = format!(
             "/search?text={}&type=all&nocorrect=false&page=0",
             encode_path_segment(trimmed)
         );
-        let value = client.get(&search_path).await?;
-        let mut out = Vec::new();
-        if let Some(artists) = value.pointer("/artists/results").and_then(Value::as_array) {
-            for item in artists.iter().take(5) {
-                if let (Some(id), Some(name)) = (
-                    item.get("id").and_then(value_to_string),
-                    item.get("name").and_then(Value::as_str),
-                ) {
-                    out.push(SearchResult {
-                        kind: SearchResultKind::Artist,
-                        id,
-                        name: name.to_string(),
-                    });
+        let search_results = match client.get(&search_path).await {
+            Ok(value) => parse_search_results(&value),
+            Err(err) => match suggest {
+                Some(best) => {
+                    tracing::debug!(
+                        error = %err,
+                        "Yandex full-text search failed; returning suggest match"
+                    );
+                    return Ok(vec![best]);
                 }
-            }
-        }
-        if let Some(albums) = value.pointer("/albums/results").and_then(Value::as_array) {
-            for item in albums.iter().take(5) {
-                if let (Some(id), Some(title)) = (
-                    item.get("id").and_then(value_to_string),
-                    item.get("title").and_then(Value::as_str),
-                ) {
-                    out.push(SearchResult {
-                        kind: SearchResultKind::Album,
-                        id,
-                        name: title.to_string(),
-                    });
-                }
-            }
-        }
-        Ok(out)
+                None => return Err(err),
+            },
+        };
+        Ok(merge_catalog(suggest, search_results))
     }
 
     pub async fn fetch_search_tracks(&self, query: &str) -> Result<Vec<Track>> {
@@ -621,6 +593,10 @@ impl MusicProvider for YandexProvider {
 
     async fn album_tracks(&self, album_id: &str) -> Result<Vec<Track>> {
         self.fetch_album_tracks(album_id).await
+    }
+
+    async fn artist_albums(&self, artist_id: &str) -> Result<Vec<AlbumSummary>> {
+        self.fetch_artist_albums(artist_id).await
     }
 
     async fn playlist_tracks(&self, uid: &str, kind: &str) -> Result<Vec<Track>> {
@@ -750,6 +726,183 @@ fn extract_track_ids(value: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Parses album entries from `/artists/{id}/direct-albums` (or similar album lists).
+fn parse_artist_albums(value: &Value) -> Vec<AlbumSummary> {
+    let candidates = value
+        .pointer("/result/albums")
+        .and_then(Value::as_array)
+        .or_else(|| value.pointer("/result").and_then(Value::as_array))
+        .or_else(|| value.get("albums").and_then(Value::as_array))
+        .or_else(|| value.as_array());
+    let Some(items) = candidates else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let id = item
+            .get("id")
+            .or_else(|| item.get("album_id"))
+            .or_else(|| item.get("albumId"))
+            .and_then(value_to_string);
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("name").and_then(Value::as_str))
+            .or_else(|| item.pointer("/album/title").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let (Some(id), Some(title)) = (id, title) else {
+            continue;
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        out.push(AlbumSummary {
+            id,
+            title: title.to_string(),
+        });
+        if out.len() >= ARTIST_ALBUMS_LIMIT {
+            break;
+        }
+    }
+    out
+}
+
+fn search_section<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    value
+        .pointer(&format!("/{key}/results"))
+        .and_then(Value::as_array)
+        .or_else(|| {
+            value
+                .pointer(&format!("/result/{key}/results"))
+                .and_then(Value::as_array)
+        })
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+fn parse_suggest_best(value: &Value) -> Option<SearchResult> {
+    let best = value.get("best").filter(|v| !v.is_null())?;
+    let kind = best.get("type").and_then(Value::as_str)?;
+    let result = best.get("result")?;
+    let id = result.get("id").and_then(value_to_string)?;
+    match kind {
+        "artist" => {
+            let name = result
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())?;
+            Some(SearchResult {
+                kind: SearchResultKind::Artist,
+                id,
+                name: name.to_string(),
+            })
+        }
+        "album" => {
+            let name = result
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())?;
+            Some(SearchResult {
+                kind: SearchResultKind::Album,
+                id,
+                name: name.to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Parses artists and albums from a `/search` response, capped per kind.
+fn parse_search_results(value: &Value) -> Vec<SearchResult> {
+    let mut out = Vec::new();
+    let mut seen_artists = HashSet::new();
+    for item in search_section(value, "artists")
+        .iter()
+        .take(SEARCH_CATALOG_LIMIT)
+    {
+        let Some(id) = item
+            .get("id")
+            .or_else(|| item.get("artist_id"))
+            .and_then(value_to_string)
+        else {
+            continue;
+        };
+        let Some(name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        else {
+            continue;
+        };
+        if seen_artists.insert(id.clone()) {
+            out.push(SearchResult {
+                kind: SearchResultKind::Artist,
+                id,
+                name: name.to_string(),
+            });
+        }
+    }
+    let mut seen_albums = HashSet::new();
+    for item in search_section(value, "albums")
+        .iter()
+        .take(SEARCH_CATALOG_LIMIT)
+    {
+        let Some(id) = item
+            .get("id")
+            .or_else(|| item.get("album_id"))
+            .and_then(value_to_string)
+        else {
+            continue;
+        };
+        let Some(name) = item
+            .get("title")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("name").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        else {
+            continue;
+        };
+        if seen_albums.insert(id.clone()) {
+            out.push(SearchResult {
+                kind: SearchResultKind::Album,
+                id,
+                name: name.to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn merge_catalog(suggest: Option<SearchResult>, search: Vec<SearchResult>) -> Vec<SearchResult> {
+    let mut artists = Vec::new();
+    let mut albums = Vec::new();
+    if let Some(best) = suggest {
+        match best.kind {
+            SearchResultKind::Artist => artists.push(best),
+            SearchResultKind::Album => albums.push(best),
+        }
+    }
+    for item in search {
+        let bucket = match item.kind {
+            SearchResultKind::Artist => &mut artists,
+            SearchResultKind::Album => &mut albums,
+        };
+        if !bucket.iter().any(|existing| existing.id == item.id) {
+            bucket.push(item);
+        }
+    }
+    artists.truncate(SEARCH_CATALOG_LIMIT);
+    albums.truncate(SEARCH_CATALOG_LIMIT);
+    artists.extend(albums);
+    artists
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,5 +952,215 @@ mod tests {
             extract_track_ids(&json!({"tracks": [11, {"id": "12"}]})),
             vec!["11", "12"]
         );
+    }
+
+    #[test]
+    fn parses_artist_albums_across_shapes() {
+        // Unwrapped `result` object with an `albums` array.
+        let value = json!({
+            "albums": [
+                {"id": 1, "title": "First"},
+                {"id": "2", "name": "Second"},
+                {"album_id": 3, "album": {"title": "Third"}},
+                {"albumId": "4", "title": "Fourth"},
+                {"id": 1, "title": "Duplicate"},
+                {"title": "No id"},
+                {"id": 5},
+                {"id": 6, "title": "   "},
+            ]
+        });
+        let albums = parse_artist_albums(&value);
+        assert_eq!(
+            albums,
+            vec![
+                AlbumSummary {
+                    id: "1".into(),
+                    title: "First".into()
+                },
+                AlbumSummary {
+                    id: "2".into(),
+                    title: "Second".into()
+                },
+                AlbumSummary {
+                    id: "3".into(),
+                    title: "Third".into()
+                },
+                AlbumSummary {
+                    id: "4".into(),
+                    title: "Fourth".into()
+                },
+            ]
+        );
+
+        // Raw array / bare result shapes.
+        assert_eq!(
+            parse_artist_albums(&json!([{"id": 10, "title": "Direct"}])),
+            vec![AlbumSummary {
+                id: "10".into(),
+                title: "Direct".into()
+            }]
+        );
+        assert_eq!(
+            parse_artist_albums(&json!({"result": [{"id": "11", "title": "Wrapped"}]})),
+            vec![AlbumSummary {
+                id: "11".into(),
+                title: "Wrapped".into()
+            }]
+        );
+        assert_eq!(
+            parse_artist_albums(&json!({"result": {"albums": [{"id": 12, "title": "Nested"}]}})),
+            vec![AlbumSummary {
+                id: "12".into(),
+                title: "Nested".into()
+            }]
+        );
+
+        // Missing or malformed payloads yield an empty list.
+        assert!(parse_artist_albums(&json!({})).is_empty());
+        assert!(parse_artist_albums(&json!(null)).is_empty());
+        assert!(parse_artist_albums(&json!({"albums": "nope"})).is_empty());
+    }
+
+    #[test]
+    fn caps_artist_albums() {
+        let items: Vec<Value> = (0..150)
+            .map(|i| json!({"id": i, "title": format!("Album {i}")}))
+            .collect();
+        let albums = parse_artist_albums(&json!({ "albums": items }));
+        assert_eq!(albums.len(), ARTIST_ALBUMS_LIMIT);
+        assert_eq!(albums[0].id, "0");
+        assert_eq!(albums[albums.len() - 1].id, "99");
+    }
+
+    #[test]
+    fn parses_and_merges_search_results() {
+        let search = json!({
+            "artists": {
+                "results": [
+                    {"id": 1, "name": "Artist One"},
+                    {"id": "1", "name": "Duplicate"},
+                    {"id": 2, "name": "Artist Two"},
+                    {"name": "No id"},
+                    {"id": 3},
+                ]
+            },
+            "albums": {
+                "results": [
+                    {"id": 10, "title": "Album One"},
+                    {"album_id": "11", "name": "Album Two"},
+                    {"id": 10, "title": "Duplicate"},
+                    {"id": 12},
+                ]
+            }
+        });
+        let parsed = parse_search_results(&search);
+        assert_eq!(
+            parsed,
+            vec![
+                SearchResult {
+                    kind: SearchResultKind::Artist,
+                    id: "1".into(),
+                    name: "Artist One".into()
+                },
+                SearchResult {
+                    kind: SearchResultKind::Artist,
+                    id: "2".into(),
+                    name: "Artist Two".into()
+                },
+                SearchResult {
+                    kind: SearchResultKind::Album,
+                    id: "10".into(),
+                    name: "Album One".into()
+                },
+                SearchResult {
+                    kind: SearchResultKind::Album,
+                    id: "11".into(),
+                    name: "Album Two".into()
+                },
+            ]
+        );
+
+        // Missing sections are tolerated.
+        assert!(parse_search_results(&json!({})).is_empty());
+        assert_eq!(
+            parse_search_results(&json!({"artists": {"results": [{"id": 7, "name": "Solo"}]}})),
+            vec![SearchResult {
+                kind: SearchResultKind::Artist,
+                id: "7".into(),
+                name: "Solo".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn parses_suggest_best_and_merges_deduped_catalog() {
+        let suggest_artist = parse_suggest_best(&json!({
+            "best": {"type": "artist", "result": {"id": 2, "name": "Artist Two"}}
+        }))
+        .expect("artist suggest");
+        assert_eq!(suggest_artist.kind, SearchResultKind::Artist);
+        assert_eq!(suggest_artist.id, "2");
+
+        let suggest_album = parse_suggest_best(&json!({
+            "best": {"type": "album", "result": {"id": "20", "title": "Album Twenty"}}
+        }))
+        .expect("album suggest");
+        assert_eq!(suggest_album.kind, SearchResultKind::Album);
+
+        assert!(parse_suggest_best(&json!({"best": null})).is_none());
+        assert!(parse_suggest_best(&json!({})).is_none());
+        assert!(parse_suggest_best(&json!({"best": {"type": "track", "result": {"id": 1}}})).is_none());
+        assert!(parse_suggest_best(&json!({"best": {"type": "artist", "result": {"id": 1}}})).is_none());
+
+        let search = vec![
+            SearchResult {
+                kind: SearchResultKind::Artist,
+                id: "1".into(),
+                name: "Artist One".into(),
+            },
+            SearchResult {
+                kind: SearchResultKind::Artist,
+                id: "2".into(),
+                name: "Artist Two".into(),
+            },
+            SearchResult {
+                kind: SearchResultKind::Album,
+                id: "20".into(),
+                name: "Album Twenty".into(),
+            },
+        ];
+
+        // Suggest match already present in search is not duplicated.
+        let merged = merge_catalog(Some(suggest_album.clone()), search.clone());
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].id, "1");
+        assert_eq!(merged[2], suggest_album);
+
+        // Suggest album missing from search is inserted first within its kind.
+        let merged = merge_catalog(
+            Some(suggest_album),
+            vec![SearchResult {
+                kind: SearchResultKind::Artist,
+                id: "1".into(),
+                name: "Artist One".into(),
+            }],
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].kind, SearchResultKind::Artist);
+        assert_eq!(merged[1].kind, SearchResultKind::Album);
+        assert_eq!(merged[1].id, "20");
+
+        // Per-kind cap is enforced while preserving order.
+        let many: Vec<SearchResult> = (0..12)
+            .map(|i| SearchResult {
+                kind: SearchResultKind::Artist,
+                id: i.to_string(),
+                name: format!("Artist {i}"),
+            })
+            .collect();
+        let merged = merge_catalog(None, many);
+        assert_eq!(merged.len(), SEARCH_CATALOG_LIMIT);
+        assert_eq!(merged[0].id, "0");
+        assert_eq!(merged[SEARCH_CATALOG_LIMIT - 1].id, "7");
     }
 }

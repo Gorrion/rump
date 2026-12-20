@@ -56,6 +56,10 @@ pub trait MusicProvider: Send + Sync {
         Err(unsupported(self.id(), "artist tracks"))
     }
 
+    async fn artist_albums(&self, _artist_id: &str) -> Result<Vec<AlbumSummary>> {
+        Err(unsupported(self.id(), "artist albums"))
+    }
+
     async fn album_tracks(&self, _album_id: &str) -> Result<Vec<Track>> {
         Err(unsupported(self.id(), "album tracks"))
     }

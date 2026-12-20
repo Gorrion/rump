@@ -6,6 +6,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::audio::alsa::AlsaOutput;
 use crate::audio::decoder::FileDecoder;
+use crate::audio::equalizer::Equalizer;
 use crate::audio::output::{AudioOutput, NullOutput};
 use crate::audio::viz::{Analyzer, VizTap};
 use crate::audio::{AudioCommand, AudioConfig, AudioNotice, Progress};
@@ -32,6 +33,7 @@ struct Worker {
     active: Option<Active>,
     paused: bool,
     volume: f32,
+    equalizer: Equalizer,
     f32_buf: Vec<f32>,
     i16_buf: Vec<i16>,
 }
@@ -56,6 +58,7 @@ pub fn run(
         active: None,
         paused: false,
         volume: 0.7,
+        equalizer: Equalizer::default(),
         f32_buf: Vec::new(),
         i16_buf: Vec::new(),
     };
@@ -142,12 +145,16 @@ impl Worker {
             AudioCommand::SetVolume { volume } => {
                 self.volume = volume.clamp(0.0, 1.0);
             }
+            AudioCommand::SetEqualizer { equalizer } => {
+                self.equalizer.set_settings(equalizer);
+            }
             AudioCommand::Stop => {
                 self.active = None;
                 self.paused = false;
                 self.progress.reset();
                 self.analyzer.reset();
                 self.tap.reset();
+                self.equalizer.reset();
                 if let Some(output) = self.output.as_mut() {
                     if let Err(err) = output.flush() {
                         tracing::warn!(error = %err, "failed to flush audio output");
@@ -169,6 +176,7 @@ impl Worker {
         self.analyzer.reset();
         self.tap.reset();
         self.progress.reset();
+        self.equalizer.reset();
 
         let decoder = match FileDecoder::open(path, start_ms) {
             Ok(decoder) => decoder,
@@ -223,6 +231,7 @@ impl Worker {
                 }
                 self.progress.set_position(active.position_ms);
                 self.f32_buf.clear();
+                self.equalizer.reset();
                 if let Some(output) = self.output.as_mut() {
                     if let Err(err) = output.flush() {
                         tracing::warn!(error = %err, "failed to flush audio output on seek");
@@ -295,6 +304,8 @@ impl Worker {
         match decoded {
             Ok(true) => {
                 let frames = self.f32_buf.len() / channels;
+                self.equalizer
+                    .process_interleaved(&mut self.f32_buf, channels, rate);
                 self.analyzer
                     .push_interleaved(&self.f32_buf, channels, rate, &self.tap);
                 let write_result = self.write_stereo(channels, rate);

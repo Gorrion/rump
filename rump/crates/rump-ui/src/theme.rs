@@ -9,7 +9,15 @@ pub const BEVEL_DARK: Color32 = Color32::from_rgb(14, 16, 22);
 pub const LCD_BG: Color32 = Color32::from_rgb(5, 18, 11);
 pub const LCD_BORDER: Color32 = Color32::from_rgb(16, 46, 30);
 pub const LCD_GREEN: Color32 = Color32::from_rgb(62, 236, 128);
-pub const LCD_DIM: Color32 = Color32::from_rgb(34, 122, 70);
+pub const LCD_DIM: Color32 = Color32::from_rgb(58, 166, 100);
+/// High-contrast near-white title text on the LCD panel.
+pub const LCD_TITLE: Color32 = Color32::from_rgb(236, 255, 242);
+/// Secondary artist line on the LCD panel (brighter than the old dark dim green).
+pub const LCD_ARTIST: Color32 = Color32::from_rgb(96, 206, 140);
+/// Darker inset behind the song title.
+pub const LCD_INSET: Color32 = Color32::from_rgb(2, 10, 6);
+/// Text color for the selected/current playlist row on the green accent background.
+pub const ROW_SELECTED_TEXT: Color32 = Color32::from_rgb(248, 255, 250);
 
 pub const BUTTON_FILL: Color32 = Color32::from_rgb(56, 62, 80);
 pub const BUTTON_HOVER: Color32 = Color32::from_rgb(74, 82, 106);
@@ -22,4 +30,4 @@ pub const MUTED_COLOR: Color32 = Color32::from_rgb(140, 150, 172);
 pub const DISABLED_COLOR: Color32 = Color32::from_rgb(92, 100, 120);
 pub const OK_COLOR: Color32 = Color32::from_rgb(110, 220, 130);
 pub const ERROR_COLOR: Color32 = Color32::from_rgb(240, 120, 120);
-pub const ACCENT: Color32 = Color32::from_rgb(44, 140, 88);
+pub const ACCENT: Color32 = Color32::from_rgb(34, 118, 74);

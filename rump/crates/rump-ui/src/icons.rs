@@ -19,6 +19,12 @@ pub enum Icon {
     Refresh,
     Close,
     Hide,
+    Artist,
+    Album,
+    Song,
+    ChevronRight,
+    ChevronDown,
+    Folder,
 }
 
 pub fn paint_icon(
@@ -132,6 +138,62 @@ pub fn paint_icon(
             line((-0.22, 0.22), (0.22, -0.22));
         }
         Icon::Hide => line((-0.22, 0.0), (0.22, 0.0)),
+        Icon::Artist => {
+            // Head + shoulders bust.
+            painter.circle_filled(p(0.0, -0.16), 0.155 * s, color);
+            poly(&[
+                (-0.30, 0.34),
+                (-0.26, 0.16),
+                (-0.13, 0.06),
+                (0.13, 0.06),
+                (0.26, 0.16),
+                (0.30, 0.34),
+            ]);
+        }
+        Icon::Album => {
+            // Vinyl disc: outer ring + groove + center hole.
+            painter.circle_stroke(p(0.0, 0.0), 0.30 * s, Stroke::new(lw, color));
+            painter.circle_stroke(p(0.0, 0.0), 0.16 * s, Stroke::new(lw * 0.8, color));
+            painter.circle_filled(p(0.0, 0.0), 0.065 * s, color);
+        }
+        Icon::Song => {
+            // Eighth note: head, stem, flag.
+            painter.circle_filled(p(-0.12, 0.23), 0.135 * s, color);
+            line((0.005, 0.23), (0.005, -0.29));
+            let flag = vec![p(0.005, -0.29), p(0.10, -0.23), p(0.22, -0.12)];
+            painter.add(egui::Shape::line(
+                flag,
+                Stroke::new((lw * 1.1).max(1.3), color),
+            ));
+            line((0.22, -0.12), (0.20, 0.03));
+        }
+        Icon::ChevronRight => {
+            let pts = vec![p(-0.13, -0.24), p(0.12, 0.0), p(-0.13, 0.24)];
+            painter.add(egui::Shape::line(
+                pts,
+                Stroke::new((lw * 1.25).max(1.5), color),
+            ));
+        }
+        Icon::ChevronDown => {
+            let pts = vec![p(-0.24, -0.12), p(0.0, 0.13), p(0.24, -0.12)];
+            painter.add(egui::Shape::line(
+                pts,
+                Stroke::new((lw * 1.25).max(1.5), color),
+            ));
+        }
+        Icon::Folder => {
+            // Tab + body.
+            painter.rect_filled(
+                Rect::from_min_max(p(-0.32, -0.24), p(-0.02, -0.08)),
+                1.0,
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(p(-0.32, -0.14), p(0.32, 0.26)),
+                1.0,
+                color,
+            );
+        }
     }
 }
 

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
+use crate::model::EqualizerSettings;
 use crate::paths::Paths;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,7 +54,7 @@ impl Default for HotkeysSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     pub volume: u8,
@@ -61,6 +62,7 @@ pub struct Settings {
     pub audio_device: Option<String>,
     pub http: HttpSettings,
     pub hotkeys: HotkeysSettings,
+    pub equalizer: EqualizerSettings,
 }
 
 impl Default for Settings {
@@ -78,6 +80,7 @@ impl Default for Settings {
             audio_device: None,
             http: HttpSettings::default(),
             hotkeys: HotkeysSettings::default(),
+            equalizer: EqualizerSettings::default(),
         }
     }
 }
@@ -120,6 +123,7 @@ impl Settings {
         if self.http.port == 0 {
             self.http.port = 8080;
         }
+        self.equalizer = self.equalizer.clamped();
         self
     }
 }
@@ -135,4 +139,48 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     std::fs::write(&tmp, data)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{EQUALIZER_BAND_COUNT, EQUALIZER_GAIN_MAX_DB, EQUALIZER_GAIN_MIN_DB};
+
+    #[test]
+    fn equalizer_settings_roundtrip_through_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::with_base(dir.path());
+        let mut settings = Settings::default();
+        settings.equalizer.enabled = true;
+        settings.equalizer.preamp_db = 3.5;
+        settings.equalizer.bands = vec![
+            -4.0, -2.0, 0.0, 1.5, 5.0, 4.0, 2.0, 0.0, -1.0, -3.0,
+        ];
+        settings.save_to(&paths).expect("save");
+
+        let loaded = Settings::load_from(&paths);
+        assert_eq!(loaded.equalizer, settings.equalizer);
+    }
+
+    #[test]
+    fn equalizer_settings_are_clamped_on_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let raw = r#"{
+            "equalizer": {
+                "enabled": true,
+                "preamp_db": 99.0,
+                "bands": [80.0, -80.0]
+            }
+        }"#;
+        std::fs::write(&path, raw).expect("write");
+
+        let loaded = Settings::load(&path);
+        assert!(loaded.equalizer.enabled);
+        assert_eq!(loaded.equalizer.preamp_db, EQUALIZER_GAIN_MAX_DB);
+        assert_eq!(loaded.equalizer.bands.len(), EQUALIZER_BAND_COUNT);
+        assert_eq!(loaded.equalizer.bands[0], EQUALIZER_GAIN_MAX_DB);
+        assert_eq!(loaded.equalizer.bands[1], EQUALIZER_GAIN_MIN_DB);
+        assert!(loaded.equalizer.bands[2..].iter().all(|&g| g == 0.0));
+    }
 }

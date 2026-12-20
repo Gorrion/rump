@@ -13,9 +13,9 @@ use crate::error::{Result, RumpError};
 use crate::events::Event;
 use crate::history::History;
 use crate::model::{
-    AlbumSummary, ArtistSummary, Message, MessageLevel, PlaybackStatus, PlayerSnapshot,
-    PlaylistSummary, QueueSnapshot, RepeatMode, SearchResponse, Station, Track, TrackSource,
-    VizFrame,
+    AlbumSummary, ArtistSummary, EqualizerSettings, Message, MessageLevel, PlaybackStatus,
+    PlayerSnapshot, PlaylistSummary, QueueSnapshot, RepeatMode, SearchResponse, Station, Track,
+    TrackSource, VizFrame,
 };
 use crate::paths::Paths;
 use crate::providers::yandex::auth::TokenSource;
@@ -126,6 +126,9 @@ impl Engine {
         );
         let _ = audio_tx.send(AudioCommand::SetVolume {
             volume: volume as f32 / 100.0,
+        });
+        let _ = audio_tx.send(AudioCommand::SetEqualizer {
+            equalizer: settings.equalizer.clone().clamped(),
         });
         let (events, _) = broadcast::channel(EVENT_BUFFER);
 
@@ -287,6 +290,15 @@ impl Engine {
         Ok(())
     }
 
+    pub fn equalizer(&self) -> EqualizerSettings {
+        lock(&self.inner.settings).equalizer.clone().clamped()
+    }
+
+    pub fn set_equalizer(&self, equalizer: EqualizerSettings) -> Result<()> {
+        self.inner.set_equalizer(equalizer);
+        Ok(())
+    }
+
     pub fn set_repeat(&self, mode: RepeatMode) -> Result<()> {
         self.inner.set_repeat(mode);
         Ok(())
@@ -339,13 +351,19 @@ impl Engine {
     }
 
     pub async fn search(&self, query: &str, limit: Option<usize>) -> Result<SearchResponse> {
-        let catalog = if self.inner.yandex.is_configured() {
-            self.inner.yandex.fetch_search_catalog(query).await?
+        let (catalog, tracks) = if self.inner.yandex.is_configured() {
+            let catalog = self.inner.yandex.fetch_search_catalog(query).await?;
+            let tracks = self.inner.yandex.fetch_search_tracks(query).await?;
+            (catalog, tracks)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let local = self.inner.local.search(query, limit);
-        Ok(SearchResponse { catalog, local })
+        Ok(SearchResponse {
+            catalog,
+            tracks,
+            local,
+        })
     }
 
     pub async fn liked(&self) -> Result<()> {
@@ -384,6 +402,14 @@ impl Engine {
         self.inner
             .play_tracks(tracks, Some(0), Some("artist".into()))
             .await
+    }
+
+    pub async fn artist_albums(&self, artist_id: &str) -> Result<Vec<AlbumSummary>> {
+        MusicProvider::artist_albums(self.inner.yandex.as_ref(), artist_id).await
+    }
+
+    pub async fn album_tracks(&self, album_id: &str) -> Result<Vec<Track>> {
+        MusicProvider::album_tracks(self.inner.yandex.as_ref(), album_id).await
     }
 
     pub async fn album(&self, album_id: &str) -> Result<()> {
@@ -510,6 +536,7 @@ impl Inner {
             position
         };
         let port = self.http_port.load(Ordering::Relaxed);
+        let equalizer = lock(&self.settings).equalizer.clone().clamped();
         PlayerSnapshot {
             status: state.status,
             track: state.current.clone(),
@@ -524,6 +551,7 @@ impl Inner {
             audio_backend: state.audio_backend.clone(),
             yandex_configured: self.yandex.is_configured(),
             http_port: (port > 0).then_some(port),
+            equalizer,
         }
     }
 
@@ -908,6 +936,23 @@ impl Inner {
         self.emit_state();
     }
 
+    fn set_equalizer(&self, equalizer: EqualizerSettings) {
+        let equalizer = equalizer.clamped();
+        self.send(AudioCommand::SetEqualizer {
+            equalizer: equalizer.clone(),
+        });
+        {
+            let mut settings = lock(&self.settings);
+            if settings.equalizer != equalizer {
+                settings.equalizer = equalizer;
+                if let Err(err) = settings.save_to(&self.paths) {
+                    tracing::warn!(error = %err, "failed to save settings");
+                }
+            }
+        }
+        self.emit_state();
+    }
+
     async fn play_tracks(
         &self,
         tracks: Vec<Track>,
@@ -1146,6 +1191,34 @@ mod tests {
         );
         assert!(engine.inner.load_tracks(Vec::new(), "liked").is_err());
 
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn equalizer_updates_snapshot_and_persists_clamped_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::with_base(dir.path());
+        let mut options = EngineOptions::new(paths.clone());
+        options.force_null_audio = true;
+        let engine = Engine::new(options).await.expect("engine");
+
+        let mut equalizer = engine.equalizer();
+        equalizer.enabled = true;
+        equalizer.preamp_db = 99.0;
+        equalizer.bands[0] = 42.0;
+        equalizer.bands[1] = -42.0;
+        engine
+            .set_equalizer(equalizer)
+            .expect("set equalizer");
+
+        let snapshot = engine.snapshot();
+        assert!(snapshot.equalizer.enabled);
+        assert_eq!(snapshot.equalizer.preamp_db, 12.0);
+        assert_eq!(snapshot.equalizer.bands[0], 12.0);
+        assert_eq!(snapshot.equalizer.bands[1], -12.0);
+
+        let saved = Settings::load_from(&paths);
+        assert_eq!(saved.equalizer, snapshot.equalizer);
         engine.shutdown().await;
     }
 }

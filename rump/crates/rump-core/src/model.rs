@@ -147,6 +147,57 @@ pub struct PlayerSnapshot {
     pub yandex_configured: bool,
     #[serde(default)]
     pub http_port: Option<u16>,
+    #[serde(default)]
+    pub equalizer: EqualizerSettings,
+}
+
+pub const EQUALIZER_BAND_COUNT: usize = 10;
+pub const EQUALIZER_GAIN_MIN_DB: f32 = -12.0;
+pub const EQUALIZER_GAIN_MAX_DB: f32 = 12.0;
+/// Classic Winamp 10-band center frequencies (Hz).
+pub const EQUALIZER_BAND_FREQS: [f32; EQUALIZER_BAND_COUNT] = [
+    60.0, 170.0, 310.0, 600.0, 1000.0, 3000.0, 6000.0, 12000.0, 14000.0, 16000.0,
+];
+
+/// Winamp-style 10-band graphic equalizer configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct EqualizerSettings {
+    pub enabled: bool,
+    pub preamp_db: f32,
+    pub bands: Vec<f32>,
+}
+
+impl Default for EqualizerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preamp_db: 0.0,
+            bands: vec![0.0; EQUALIZER_BAND_COUNT],
+        }
+    }
+}
+
+impl EqualizerSettings {
+    pub fn flat() -> Self {
+        Self::default()
+    }
+
+    /// Clamp preamp/band gains to the Winamp range and normalize the band count.
+    pub fn clamped(mut self) -> Self {
+        self.preamp_db = clamp_eq_gain(self.preamp_db);
+        self.bands.resize(EQUALIZER_BAND_COUNT, 0.0);
+        self.bands = self.bands.into_iter().map(clamp_eq_gain).collect();
+        self
+    }
+}
+
+fn clamp_eq_gain(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(EQUALIZER_GAIN_MIN_DB, EQUALIZER_GAIN_MAX_DB)
+    } else {
+        0.0
+    }
 }
 
 /// Full queue contents.
@@ -199,11 +250,13 @@ pub struct SearchResult {
     pub name: String,
 }
 
-/// Combined search response: catalog entities plus directly playable local tracks.
+/// Combined search response: catalog entities, Yandex tracks, and local tracks.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct SearchResponse {
     #[serde(default)]
     pub catalog: Vec<SearchResult>,
+    #[serde(default)]
+    pub tracks: Vec<Track>,
     #[serde(default)]
     pub local: Vec<Track>,
 }

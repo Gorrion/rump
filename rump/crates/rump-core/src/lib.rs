@@ -29,7 +29,8 @@ pub use crate::events::Event;
 pub use crate::history::History;
 pub use crate::ipc::{IpcClient, call, default_socket_path};
 pub use crate::model::{
-    AlbumSummary, ArtistSummary, HistoryEntry, Message, MessageLevel, PlaybackStatus,
+    AlbumSummary, ArtistSummary, EQUALIZER_BAND_COUNT, EQUALIZER_BAND_FREQS, EQUALIZER_GAIN_MAX_DB,
+    EQUALIZER_GAIN_MIN_DB, EqualizerSettings, HistoryEntry, Message, MessageLevel, PlaybackStatus,
     PlayerSnapshot, PlaylistSummary, QueueSnapshot, RepeatMode, SearchResponse, SearchResult,
     SearchResultKind, Station, Track, TrackSource, VIZ_BANDS, VIZ_WAVEFORM_POINTS, VizFrame,
 };
