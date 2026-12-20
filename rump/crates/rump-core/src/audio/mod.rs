@@ -1,0 +1,111 @@
+mod alsa;
+mod decoder;
+mod output;
+mod viz;
+mod worker;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::thread::JoinHandle;
+
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::model::Track;
+
+pub use self::alsa::AlsaOutput;
+pub use self::decoder::{FileDecoder, probe_duration_ms};
+pub use self::output::{AudioOutput, NullOutput};
+pub use self::viz::{Analyzer, VizTap};
+
+#[derive(Debug, Clone, Default)]
+pub struct AudioConfig {
+    pub device: Option<String>,
+    pub force_null: bool,
+}
+
+#[derive(Debug)]
+pub enum AudioCommand {
+    Load {
+        playback_id: u64,
+        track: Track,
+        path: PathBuf,
+        start_ms: u64,
+        autoplay: bool,
+    },
+    Play,
+    Pause,
+    Seek {
+        ms: u64,
+    },
+    SetVolume {
+        volume: f32,
+    },
+    Stop,
+    Shutdown,
+}
+
+#[derive(Debug)]
+pub enum AudioNotice {
+    Started {
+        playback_id: u64,
+        backend: String,
+        duration_ms: u64,
+    },
+    Ended {
+        playback_id: u64,
+    },
+    Error {
+        playback_id: u64,
+        message: String,
+    },
+}
+
+/// Lock-free position/duration shared between the engine and the audio worker.
+#[derive(Debug, Default)]
+pub struct Progress {
+    position_ms: AtomicU64,
+    duration_ms: AtomicU64,
+}
+
+impl Progress {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn position_ms(&self) -> u64 {
+        self.position_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn duration_ms(&self) -> u64 {
+        self.duration_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn set_position(&self, ms: u64) {
+        self.position_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn set_duration(&self, ms: u64) {
+        self.duration_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn reset(&self) {
+        self.position_ms.store(0, Ordering::Relaxed);
+        self.duration_ms.store(0, Ordering::Relaxed);
+    }
+}
+
+pub fn spawn_audio_worker(
+    config: AudioConfig,
+    progress: Arc<Progress>,
+    tap: Arc<VizTap>,
+    notices: UnboundedSender<AudioNotice>,
+) -> (Sender<AudioCommand>, JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::Builder::new()
+        .name("rump-audio".into())
+        .spawn(move || worker::run(rx, notices, progress, tap, config))
+        .expect("failed to spawn audio worker thread");
+    (tx, handle)
+}

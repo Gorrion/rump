@@ -1,0 +1,264 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// Origin of a track, used to pick the right provider and cache key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TrackSource {
+    Local { path: PathBuf },
+    Yandex { track_id: String },
+    Url { url: String },
+}
+
+/// A playable track regardless of where it comes from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Track {
+    /// Globally unique id, prefixed by source (`ym:`, `local:`, `url:`).
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub artists: Vec<String>,
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    pub source: TrackSource,
+}
+
+impl Track {
+    pub fn yandex(
+        track_id: impl Into<String>,
+        title: impl Into<String>,
+        artists: Vec<String>,
+        album: Option<String>,
+        duration_ms: u64,
+        cover_url: Option<String>,
+    ) -> Self {
+        let track_id = track_id.into();
+        Self {
+            id: format!("ym:{track_id}"),
+            title: title.into(),
+            artists,
+            album,
+            duration_ms,
+            cover_url,
+            source: TrackSource::Yandex { track_id },
+        }
+    }
+
+    pub fn local(path: PathBuf, title: impl Into<String>, duration_ms: u64) -> Self {
+        let id = format!("local:{}", path.display());
+        Self {
+            id,
+            title: title.into(),
+            artists: Vec::new(),
+            album: None,
+            duration_ms,
+            cover_url: None,
+            source: TrackSource::Local { path },
+        }
+    }
+
+    pub fn artist_line(&self) -> String {
+        if self.artists.is_empty() {
+            "Unknown artist".to_string()
+        } else {
+            self.artists.join(", ")
+        }
+    }
+}
+
+/// High-level playback status shown in snapshots and events.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackStatus {
+    #[default]
+    Stopped,
+    Loading,
+    Playing,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "all" | "queue" => Some(Self::All),
+            "one" | "track" => Some(Self::One),
+            _ => None,
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::All => "all",
+            Self::One => "one",
+        }
+    }
+}
+
+/// Snapshot of the player state, broadcast as an event and returned by queries.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct PlayerSnapshot {
+    #[serde(default)]
+    pub status: PlaybackStatus,
+    #[serde(default)]
+    pub track: Option<Track>,
+    #[serde(default)]
+    pub position_ms: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub volume: u8,
+    #[serde(default)]
+    pub queue_index: Option<usize>,
+    #[serde(default)]
+    pub queue_len: usize,
+    #[serde(default)]
+    pub repeat: RepeatMode,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub audio_backend: Option<String>,
+    #[serde(default)]
+    pub yandex_configured: bool,
+    #[serde(default)]
+    pub http_port: Option<u16>,
+}
+
+/// Full queue contents.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct QueueSnapshot {
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub current_index: Option<usize>,
+}
+
+/// Visualization frame computed from live PCM samples.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VizFrame {
+    /// Logarithmically spaced spectrum bands, normalized to 0..=1.
+    pub bands: Vec<f32>,
+    /// Downsampled waveform in -1..=1.
+    pub waveform: Vec<f32>,
+    /// Peak amplitude of the analysis window, 0..=1.
+    pub peak: f32,
+}
+
+pub const VIZ_BANDS: usize = 64;
+pub const VIZ_WAVEFORM_POINTS: usize = 128;
+
+impl Default for VizFrame {
+    fn default() -> Self {
+        Self {
+            bands: vec![0.0; VIZ_BANDS],
+            waveform: vec![0.0; VIZ_WAVEFORM_POINTS],
+            peak: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchResultKind {
+    #[default]
+    Artist,
+    Album,
+}
+
+/// Catalog entity returned by search (kept compatible with yaamp's `/search`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SearchResult {
+    #[serde(rename = "type")]
+    pub kind: SearchResultKind,
+    pub id: String,
+    pub name: String,
+}
+
+/// Combined search response: catalog entities plus directly playable local tracks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct SearchResponse {
+    #[serde(default)]
+    pub catalog: Vec<SearchResult>,
+    #[serde(default)]
+    pub local: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Station {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlaylistSummary {
+    pub uid: String,
+    pub kind: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtistSummary {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AlbumSummary {
+    pub id: String,
+    pub title: String,
+}
+
+/// One entry in the play history, capped and de-duplicated consecutively.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HistoryEntry {
+    pub track: Track,
+    pub played_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageLevel {
+    Info,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Message {
+    pub level: MessageLevel,
+    pub text: String,
+}
+
+/// Stream location resolved for a track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamSource {
+    Local(PathBuf),
+    Remote {
+        url: String,
+        headers: Vec<(String, String)>,
+    },
+}

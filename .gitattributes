@@ -1,0 +1,19 @@
+# Normalize line endings to LF for all text files.
+* text=auto eol=lf
+
+# Source and configuration
+*.rs text diff=rust
+*.toml text
+*.lock text
+*.json text
+*.yaml text
+*.yml text
+*.md text
+*.sh text eol=lf
+*.html text
+*.css text
+*.js text
+*.ts text
+
+# Keep lockfiles out of language statistics and generated diffs
+Cargo.lock linguist-generated=true

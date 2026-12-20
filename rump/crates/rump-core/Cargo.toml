@@ -1,0 +1,31 @@
+[package]
+name = "rump-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Headless audio engine, queue, providers, FFT tap, IPC and HTTP API for Rump"
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+libc.workspace = true
+libloading.workspace = true
+md-5.workspace = true
+reqwest.workspace = true
+rustfft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rump Remote</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #101215;
+    --panel: #171a1f;
+    --panel-2: #1e2228;
+    --line: #2a2f37;
+    --text: #e6e9ee;
+    --muted: #8a93a0;
+    --accent: #5eead4;
+    --danger: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    justify-content: center;
+    padding: 24px 16px;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { width: 100%; max-width: 520px; display: flex; flex-direction: column; gap: 14px; }
+  section {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 14px;
+  }
+  h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: .02em; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .status { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
+  .status.playing { color: var(--accent); }
+  .track { margin: 8px 0 2px; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+  .artist { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  .progress {
+    height: 6px;
+    margin: 12px 0 6px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    overflow: hidden;
+  }
+  .progress > div { height: 100%; width: 0; background: var(--accent); transition: width .25s linear; }
+  .times { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .controls { display: flex; gap: 8px; margin-top: 12px; }
+  button {
+    flex: 1;
+    padding: 9px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    color: var(--text);
+    font: inherit;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  button:hover { border-color: #3a414c; }
+  button:active { transform: translateY(1px); }
+  button.primary { background: var(--accent); color: #08201c; border-color: transparent; }
+  button.small { flex: 0 0 auto; padding: 4px 9px; font-size: 12px; }
+  .volume { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+  .volume input { flex: 1; accent-color: var(--accent); }
+  .volume span { width: 36px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+  input[type="search"], input[type="text"] {
+    flex: 1;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    color: var(--text);
+    font: inherit;
+    min-width: 0;
+  }
+  input:focus { outline: 1px solid var(--accent); }
+  .list { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 260px; overflow-y: auto; }
+  .list li {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--panel-2);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+  .list li.clickable { cursor: pointer; }
+  .list li.clickable:hover { background: #252b33; }
+  .list li.current { outline: 1px solid var(--accent); }
+  .muted { color: var(--muted); }
+  .error { color: var(--danger); font-size: 12px; }
+  .search-row { display: flex; gap: 8px; }
+  .search-row button { flex: 0 0 auto; }
+</style>
+</head>
+<body>
+<main>
+  <section>
+    <div class="row">
+      <h1>Rump</h1>
+      <span id="status" class="status">connecting</span>
+    </div>
+    <div id="track" class="track">Nothing playing</div>
+    <div id="artist" class="artist"></div>
+    <div class="progress"><div id="bar"></div></div>
+    <div class="times"><span id="pos">0:00</span><span id="dur">0:00</span></div>
+    <div class="controls">
+      <button id="prev" title="Previous">Prev</button>
+      <button id="toggle" class="primary" title="Play/Pause">Play</button>
+      <button id="next" title="Next">Next</button>
+      <button id="stop" title="Stop">Stop</button>
+    </div>
+    <div class="volume">
+      <span>Vol</span>
+      <input id="volume" type="range" min="0" max="100" value="70">
+      <span id="volume-label">70%</span>
+      <button id="repeat" class="small" title="Repeat mode">off</button>
+    </div>
+    <div id="error" class="error"></div>
+  </section>
+
+  <section>
+    <div class="search-row">
+      <input id="query" type="search" placeholder="Search artists, albums or local files">
+      <button id="search-btn">Search</button>
+    </div>
+    <ul id="results" class="list"></ul>
+  </section>
+
+  <section>
+    <div class="row">
+      <strong>Queue</strong>
+      <span id="queue-meta" class="muted"></span>
+    </div>
+    <ul id="queue" class="list"></ul>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+const state = { snapshot: null, queue: [], lastVolumeSent: null };
+
+function formatTime(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const ss = String(s).padStart(2, "0");
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+}
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.success === false) {
+    throw new Error(data.error || `HTTP ${response.status}`);
+  }
+  return data;
+}
+
+async function action(name, params) {
+  const response = await fetch("/api/action", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: name, params: params || {} }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.success === false) {
+    throw new Error(data.error || `HTTP ${response.status}`);
+  }
+  return data.result;
+}
+
+function showError(message) {
+  $("error").textContent = message || "";
+}
+
+function render(snapshot) {
+  state.snapshot = snapshot;
+  const statusEl = $("status");
+  statusEl.textContent = snapshot.status;
+  statusEl.classList.toggle("playing", snapshot.status === "playing");
+  $("track").textContent = snapshot.track ? snapshot.track.title : "Nothing playing";
+  $("artist").textContent = snapshot.track
+    ? [snapshot.track.artists.join(", "), snapshot.track.album].filter(Boolean).join(" · ")
+    : "";
+  const percent = snapshot.durationMs > 0
+    ? Math.min(100, (snapshot.positionMs / snapshot.durationMs) * 100)
+    : 0;
+  $("bar").style.width = `${percent}%`;
+  $("pos").textContent = formatTime(snapshot.positionMs);
+  $("dur").textContent = formatTime(snapshot.durationMs);
+  $("toggle").textContent = snapshot.status === "playing" || snapshot.status === "loading" ? "Pause" : "Play";
+  if (document.activeElement !== $("volume")) {
+    $("volume").value = snapshot.volume;
+  }
+  $("volume-label").textContent = `${snapshot.volume}%`;
+  $("repeat").textContent = snapshot.repeat;
+  showError(snapshot.error || "");
+}
+
+function renderQueue() {
+  const list = $("queue");
+  list.innerHTML = "";
+  const current = state.snapshot ? state.snapshot.queueIndex : null;
+  state.queue.forEach((track, index) => {
+    const li = document.createElement("li");
+    if (index === current) li.classList.add("current");
+    const title = document.createElement("span");
+    title.textContent = `${index + 1}. ${track.title}`;
+    const meta = document.createElement("span");
+    meta.className = "muted";
+    meta.textContent = track.artists.join(", ") || formatTime(track.durationMs);
+    li.append(title, meta);
+    li.classList.add("clickable");
+    li.addEventListener("click", () => action("queue_play", { index }).catch((e) => showError(e.message)));
+    list.append(li);
+  });
+  $("queue-meta").textContent = `${state.queue.length} track${state.queue.length === 1 ? "" : "s"}`;
+}
+
+async function refresh() {
+  try {
+    const [snapshot, queue] = await Promise.all([action("state"), action("queue")]);
+    render(snapshot);
+    state.queue = queue.tracks || [];
+    renderQueue();
+  } catch (error) {
+    $("status").textContent = "offline";
+    showError(error.message);
+  }
+}
+
+async function refreshQueue() {
+  try {
+    const queue = await action("queue");
+    state.queue = queue.tracks || [];
+    renderQueue();
+  } catch (_) {}
+}
+
+function bind() {
+  $("prev").addEventListener("click", () => action("prev").then(() => refresh()).catch((e) => showError(e.message)));
+  $("next").addEventListener("click", () => action("next").then(() => refresh()).catch((e) => showError(e.message)));
+  $("stop").addEventListener("click", () => action("stop").then(() => refresh()).catch((e) => showError(e.message)));
+  $("toggle").addEventListener("click", () => action("toggle").then(() => refresh()).catch((e) => showError(e.message)));
+  $("volume").addEventListener("input", (event) => {
+    $("volume-label").textContent = `${event.target.value}%`;
+  });
+  $("volume").addEventListener("change", (event) => {
+    action("volume", { value: Number(event.target.value) }).then(() => refresh()).catch((e) => showError(e.message));
+  });
+  $("repeat").addEventListener("click", () => action("repeat", { mode: "toggle" }).then(() => refresh()).catch((e) => showError(e.message)));
+
+  const runSearch = async () => {
+    const query = $("query").value.trim();
+    if (!query) return;
+    showError("");
+    try {
+      const data = await api(`/search?query=${encodeURIComponent(query)}`);
+      renderResults(data.results || [], data.local || []);
+    } catch (error) {
+      showError(error.message);
+    }
+  };
+  $("search-btn").addEventListener("click", runSearch);
+  $("query").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") runSearch();
+  });
+}
+
+function renderResults(catalog, local) {
+  const list = $("results");
+  list.innerHTML = "";
+  if (!catalog.length && !local.length) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "No results";
+    list.append(li);
+    return;
+  }
+  catalog.forEach((item) => {
+    const li = document.createElement("li");
+    li.classList.add("clickable");
+    const name = document.createElement("span");
+    name.textContent = item.name;
+    const kind = document.createElement("span");
+    kind.className = "muted";
+    kind.textContent = item.type;
+    li.append(name, kind);
+    li.addEventListener("click", () => {
+      const request = item.type === "artist"
+        ? action("artist", { id: item.id })
+        : action("album", { id: item.id });
+      request.then(() => { refresh(); refreshQueue(); }).catch((e) => showError(e.message));
+    });
+    list.append(li);
+  });
+  local.forEach((track) => {
+    const li = document.createElement("li");
+    li.classList.add("clickable");
+    const name = document.createElement("span");
+    name.textContent = track.title;
+    const kind = document.createElement("span");
+    kind.className = "muted";
+    kind.textContent = "local";
+    li.append(name, kind);
+    li.addEventListener("click", () => {
+      action("play_tracks", { tracks: [track], start: 0, source: "local" })
+        .then(() => { refresh(); refreshQueue(); })
+        .catch((e) => showError(e.message));
+    });
+    list.append(li);
+  });
+}
+
+bind();
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

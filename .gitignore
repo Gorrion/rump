@@ -1,0 +1,35 @@
+# Rust build artifacts
+target/
+**/*.rs.bk
+
+# Cargo/rustup caches inside the repo
+.cargo/
+
+# Runtime and cache files
+*.sock
+*.tmp
+*.log
+.rump/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.token
+token
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Node/web tooling (if any is added under rump/)
+node_modules/
+dist/
