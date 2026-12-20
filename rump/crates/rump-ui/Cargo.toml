@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Minimal egui visual layer for the Rump player (controls, playlist, visualizer)"
+description = "Minimal egui visual layer for the Rump player (single-window stacked widgets)"
 
 [[bin]]
 name = "rump-ui"

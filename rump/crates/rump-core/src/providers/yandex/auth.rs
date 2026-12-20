@@ -145,8 +145,9 @@ impl TokenStore {
     }
 }
 
-/// Accepts a raw token, an `OAuth ` prefixed value, or a Yandex OAuth redirect URL
-/// (with `#access_token=...` or `?access_token=...`) and returns the token itself.
+/// Accepts a raw token, an `OAuth ` prefixed value, a Yandex OAuth redirect URL
+/// (with `#access_token=...` or `?access_token=...`), or a token pasted together with
+/// its trailing `&token_type=...` fragment parameters, and returns the token itself.
 pub fn normalize_token_input(raw: &str) -> String {
     let trimmed = raw.trim();
     let trimmed = trimmed
@@ -154,26 +155,26 @@ pub fn normalize_token_input(raw: &str) -> String {
         .or_else(|| trimmed.strip_prefix("oauth "))
         .unwrap_or(trimmed);
     let trimmed = trimmed.trim().trim_matches('"');
-    token_from_redirect(trimmed).unwrap_or_else(|| trimmed.to_string())
+    token_from_redirect(trimmed).unwrap_or_else(|| {
+        trimmed
+            .split(['&', '?', '#'])
+            .next()
+            .unwrap_or(trimmed)
+            .trim()
+            .trim_matches('"')
+            .to_string()
+    })
 }
 
 fn token_from_redirect(text: &str) -> Option<String> {
-    if !text.contains("access_token=") {
-        return None;
-    }
-    for section in text.split(['?', '#']).skip(1) {
-        for pair in section.split('&') {
-            if let Some((key, value)) = pair.split_once('=')
-                && key == "access_token"
-            {
-                let token = value.trim().trim_matches('"');
-                if !token.is_empty() {
-                    return Some(token.to_string());
-                }
-            }
-        }
-    }
-    None
+    let (_, value) = text.split_once("access_token=")?;
+    let token = value
+        .split(['&', '#', '?', ' ', '\t', '\r', '\n'])
+        .next()
+        .unwrap_or(value)
+        .trim()
+        .trim_matches('"');
+    (!token.is_empty()).then(|| token.to_string())
 }
 
 /// Accepts either a raw token, a line starting with `OAuth `, or a small JSON file
@@ -252,6 +253,14 @@ mod tests {
         assert_eq!(
             normalize_token_input("  OAuth prefixed-token  "),
             "prefixed-token"
+        );
+        assert_eq!(
+            normalize_token_input("access_token=bare-key-token&token_type=bearer"),
+            "bare-key-token"
+        );
+        assert_eq!(
+            normalize_token_input("y0_AgAAAAtoken&token_type=bearer&expires_in=31536000&cid=abc"),
+            "y0_AgAAAAtoken"
         );
     }
 }

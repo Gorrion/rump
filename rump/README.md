@@ -1,6 +1,6 @@
 # Rump
 
-A headless-first Rust audio player for Linux with a minimal three-window visual layer.
+A headless-first Rust audio player for Linux with a minimal single-window visual layer.
 It ports the useful feature set of `yaamp` (local playback, Yandex Music, radio, likes, history,
 search, caching, a compatibility HTTP API) onto a clean split between a display-free core and an
 optional egui frontend.
@@ -163,17 +163,20 @@ alongside a token file; an environment-variable token still takes precedence.
 
 ## UI
 
-`rump-ui` opens three compact windows (X11 places them at the configured stacked positions for a
-side panel; `--always-on-top` keeps them on top):
+`rump-ui` opens a single compact window (`--always-on-top` keeps it on top) with widgets stacked
+vertically at a common width:
 
 - **Controls** — track metadata, progress bar (drag to seek), transport, provider actions
   (My Wave, Liked, Like, Dislike — enabled when Yandex is configured and the track supports them),
-  **Login to Yandex Music** / paste-link login / **Log out**, volume, repeat mode, and
-  Playlist/Visualizer toggles.
+  **Login to Yandex Music** / paste-link login / **Log out**, volume, repeat mode, and status.
 - **Playlist** — tabs for Queue (click to play, `x` to remove), Search (catalog + local results,
   click to play), and History (click to replay).
 - **Visualizer** — real-time 64-band spectrum bars, waveform, and peak line fed from the core's
   audio telemetry.
+
+Each widget can be shown or hidden from the toolbar toggles or its own **Hide** button. Showing a
+widget adds it to the vertical stack and grows the window height to fit; hiding it shrinks the
+window height accordingly.
 
 All state comes from the core's event/snapshot stream; the UI reconnects automatically if the
 daemon restarts, shows connection errors, and terminates a daemon it spawned on exit.
@@ -219,8 +222,8 @@ DISPLAY=:99 ./target/debug/rump-ui --no-spawn
 ## Linux side-panel notes
 
 - The UI uses `with_position` / `with_inner_size` as a hint. X11 window managers honour it;
-  Wayland compositors intentionally ignore client-requested positions, so tiles/stack the windows
-  with your compositor rules (app ids: `rump`, `rump-playlist`, `rump-visualizer`).
+  Wayland compositors intentionally ignore client-requested positions, so tile/stack the window
+  with your compositor rules (app id: `rump`). The window height follows the visible widgets.
 - `--always-on-top` works on both X11 and Wayland (via the compositor's foreign-toplevel support
   where available).
 - MPRIS (`org.mpris.MediaPlayer2`) integration is **not implemented**; use `rump` CLI, the IPC

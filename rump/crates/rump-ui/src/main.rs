@@ -24,7 +24,7 @@ struct Args {
     /// Never attempt to spawn rumpd automatically.
     #[arg(long)]
     no_spawn: bool,
-    /// Keep all windows above other windows (handy for a compact side panel).
+    /// Keep the window above other windows (handy for a compact side panel).
     #[arg(long)]
     always_on_top: bool,
 }
@@ -64,8 +64,8 @@ fn main() {
         .with_title("Rump")
         .with_app_id("rump")
         .with_position([24.0, 40.0])
-        .with_inner_size([360.0, 330.0])
-        .with_min_inner_size([320.0, 300.0]);
+        .with_inner_size([380.0, 720.0])
+        .with_min_inner_size([320.0, 64.0]);
     if always_on_top {
         viewport = viewport.with_always_on_top();
     }
@@ -87,7 +87,6 @@ fn main() {
                 shared,
                 command_tx,
                 spawned_daemon,
-                always_on_top,
             )))
         }),
     );

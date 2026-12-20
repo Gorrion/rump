@@ -17,6 +17,15 @@ use crate::state::{Notice, Reply, SharedModel, UiCommand, Versions, lock_model, 
 
 const ERROR_COLOR: Color32 = Color32::from_rgb(240, 120, 120);
 const OK_COLOR: Color32 = Color32::from_rgb(110, 220, 130);
+const CARD_FILL: Color32 = Color32::from_rgb(24, 27, 36);
+const CARD_STROKE: Color32 = Color32::from_rgb(45, 50, 62);
+
+const WINDOW_WIDTH: f32 = 380.0;
+const MIN_WINDOW_WIDTH: f32 = 320.0;
+const MIN_WINDOW_HEIGHT: f32 = 64.0;
+const PANEL_MARGIN: f32 = 8.0;
+const PLAYLIST_HEIGHT: f32 = 230.0;
+const VIZ_HEIGHT: f32 = 140.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -30,7 +39,6 @@ pub struct RumpApp {
     shared: SharedModel,
     command_tx: Sender<UiCommand>,
     spawned_daemon: Option<Child>,
-    always_on_top: bool,
 
     synced: Versions,
     snapshot: PlayerSnapshot,
@@ -54,8 +62,10 @@ pub struct RumpApp {
 
     seek_preview: Option<f32>,
     volume_preview: Option<u8>,
+    show_controls: bool,
     show_playlist: bool,
     show_viz: bool,
+    last_window_height: f32,
 }
 
 impl RumpApp {
@@ -65,7 +75,6 @@ impl RumpApp {
         shared: SharedModel,
         command_tx: Sender<UiCommand>,
         spawned_daemon: Option<Child>,
-        always_on_top: bool,
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         Self {
@@ -73,7 +82,6 @@ impl RumpApp {
             shared,
             command_tx,
             spawned_daemon,
-            always_on_top,
             synced: Versions::default(),
             snapshot: PlayerSnapshot::default(),
             queue: QueueSnapshot::default(),
@@ -93,8 +101,10 @@ impl RumpApp {
             login_input: String::new(),
             seek_preview: None,
             volume_preview: None,
+            show_controls: true,
             show_playlist: true,
             show_viz: true,
+            last_window_height: 0.0,
         }
     }
 
@@ -260,9 +270,7 @@ impl RumpApp {
         });
     }
 
-    fn controls_ui(&mut self, ui: &mut egui::Ui) {
-        let tx = self.command_tx.clone();
-
+    fn toolbar_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading("Rump");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -274,7 +282,53 @@ impl RumpApp {
                 ui.label(egui::RichText::new(text).color(color).small());
             });
         });
-        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Widgets:").weak().small());
+            ui.toggle_value(&mut self.show_controls, "Controls");
+            ui.toggle_value(&mut self.show_playlist, "Playlist");
+            ui.toggle_value(&mut self.show_viz, "Visualizer");
+        });
+    }
+
+    fn widgets_ui(&mut self, ui: &mut egui::Ui) {
+        if self.show_controls {
+            let (_, hide) = widget_frame(ui, "Playback controls", |ui| self.controls_ui(ui));
+            if hide {
+                self.show_controls = false;
+            }
+        }
+        if self.show_playlist {
+            let (_, hide) = widget_frame(ui, "Playlist", |ui| self.playlist_ui(ui));
+            if hide {
+                self.show_playlist = false;
+            }
+        }
+        if self.show_viz {
+            let (_, hide) = widget_frame(ui, "Visualizer", |ui| self.viz_ui(ui));
+            if hide {
+                self.show_viz = false;
+            }
+        }
+    }
+
+    fn sync_window_height(&mut self, ctx: &egui::Context, content_height: f32) {
+        let height = content_height.max(MIN_WINDOW_HEIGHT);
+        if (height - self.last_window_height).abs() < 0.5 {
+            return;
+        }
+        let width = ctx.input(|input| {
+            input
+                .viewport()
+                .inner_rect
+                .map_or(WINDOW_WIDTH, |rect| rect.width())
+        });
+        let width = width.max(MIN_WINDOW_WIDTH);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
+        self.last_window_height = height;
+    }
+
+    fn controls_ui(&mut self, ui: &mut egui::Ui) {
+        let tx = self.command_tx.clone();
 
         match &self.snapshot.track {
             Some(track) => {
@@ -421,13 +475,9 @@ impl RumpApp {
         }
 
         let repeat_label = format!("Repeat: {}", self.snapshot.repeat.as_str());
-        ui.horizontal(|ui| {
-            if ui.button(repeat_label).clicked() {
-                send_cmd(&tx, "repeat", json!({ "mode": "toggle" }));
-            }
-            ui.toggle_value(&mut self.show_playlist, "Playlist");
-            ui.toggle_value(&mut self.show_viz, "Visualizer");
-        });
+        if ui.button(repeat_label).clicked() {
+            send_cmd(&tx, "repeat", json!({ "mode": "toggle" }));
+        }
 
         if !self.connected {
             if let Some(err) = &self.connection_error {
@@ -450,43 +500,45 @@ impl RumpApp {
     }
 
     fn playlist_ui(&mut self, ui: &mut egui::Ui) {
-        if ui.ctx().input(|i| i.viewport().close_requested()) {
-            self.show_playlist = false;
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        ui.horizontal(|ui| {
-            if ui
-                .selectable_label(
-                    self.tab == Tab::Queue,
-                    format!("Queue ({})", self.queue.tracks.len()),
-                )
-                .clicked()
-            {
-                self.tab = Tab::Queue;
-            }
-            if ui
-                .selectable_label(self.tab == Tab::Search, "Search")
-                .clicked()
-            {
-                self.tab = Tab::Search;
-            }
-            if ui
-                .selectable_label(
-                    self.tab == Tab::History,
-                    format!("History ({})", self.history.len()),
-                )
-                .clicked()
-            {
-                self.tab = Tab::History;
-            }
-        });
-        ui.separator();
-        match self.tab {
-            Tab::Queue => self.queue_tab(ui),
-            Tab::Search => self.search_tab(ui),
-            Tab::History => self.history_tab(ui),
-        }
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), PLAYLIST_HEIGHT),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_min_size(egui::vec2(ui.available_width(), PLAYLIST_HEIGHT));
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(
+                            self.tab == Tab::Queue,
+                            format!("Queue ({})", self.queue.tracks.len()),
+                        )
+                        .clicked()
+                    {
+                        self.tab = Tab::Queue;
+                    }
+                    if ui
+                        .selectable_label(self.tab == Tab::Search, "Search")
+                        .clicked()
+                    {
+                        self.tab = Tab::Search;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.tab == Tab::History,
+                            format!("History ({})", self.history.len()),
+                        )
+                        .clicked()
+                    {
+                        self.tab = Tab::History;
+                    }
+                });
+                ui.separator();
+                match self.tab {
+                    Tab::Queue => self.queue_tab(ui),
+                    Tab::Search => self.search_tab(ui),
+                    Tab::History => self.history_tab(ui),
+                }
+            },
+        );
     }
 
     fn queue_tab(&mut self, ui: &mut egui::Ui) {
@@ -498,6 +550,7 @@ impl RumpApp {
         let current = self.snapshot.queue_index.or(self.queue.current_index);
         let len = self.queue.tracks.len();
         egui::ScrollArea::vertical()
+            .max_height(ui.available_height())
             .auto_shrink([false, false])
             .show_rows(ui, 26.0, len, |ui, range| {
                 for index in range {
@@ -560,6 +613,7 @@ impl RumpApp {
         };
         let tx = self.command_tx.clone();
         egui::ScrollArea::vertical()
+            .max_height(ui.available_height())
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if !response.catalog.is_empty() {
@@ -611,6 +665,7 @@ impl RumpApp {
         let tx = self.command_tx.clone();
         let len = self.history.len();
         egui::ScrollArea::vertical()
+            .max_height(ui.available_height())
             .auto_shrink([false, false])
             .show_rows(ui, 26.0, len, |ui, range| {
                 for index in range {
@@ -634,12 +689,8 @@ impl RumpApp {
     }
 
     fn viz_ui(&mut self, ui: &mut egui::Ui) {
-        if ui.ctx().input(|i| i.viewport().close_requested()) {
-            self.show_viz = false;
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        let (response, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::hover());
+        let size = egui::vec2(ui.available_width(), VIZ_HEIGHT);
+        let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
         let rect = response.rect;
         painter.rect_filled(rect, 6.0, Color32::from_rgb(10, 12, 18));
         let inner = rect.shrink2(egui::vec2(8.0, 8.0));
@@ -705,67 +756,55 @@ impl RumpApp {
             Color32::from_rgba_unmultiplied(200, 210, 230, 150),
         );
     }
+}
 
-    fn playlist_builder(&self) -> egui::ViewportBuilder {
-        let builder = egui::ViewportBuilder::default()
-            .with_title("Rump — Playlist")
-            .with_app_id("rump-playlist")
-            .with_position([24.0, 382.0])
-            .with_inner_size([390.0, 400.0])
-            .with_min_inner_size([300.0, 240.0]);
-        if self.always_on_top {
-            builder.with_always_on_top()
-        } else {
-            builder
-        }
-    }
-
-    fn viz_builder(&self) -> egui::ViewportBuilder {
-        let builder = egui::ViewportBuilder::default()
-            .with_title("Rump — Visualizer")
-            .with_app_id("rump-visualizer")
-            .with_position([24.0, 794.0])
-            .with_inner_size([390.0, 170.0])
-            .with_min_inner_size([240.0, 110.0]);
-        if self.always_on_top {
-            builder.with_always_on_top()
-        } else {
-            builder
-        }
-    }
+fn widget_frame<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> (R, bool) {
+    let mut hide = false;
+    let frame = egui::Frame::new()
+        .fill(CARD_FILL)
+        .stroke(egui::Stroke::new(1.0, CARD_STROKE))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::same(8));
+    let inner = frame.show(ui, |ui| {
+        ui.take_available_width();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(title).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Hide").clicked() {
+                    hide = true;
+                }
+            });
+        });
+        ui.add_space(2.0);
+        add_contents(ui)
+    });
+    (inner.inner, hide)
 }
 
 impl eframe::App for RumpApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.sync_model();
         let ctx = ui.ctx().clone();
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.controls_ui(ui);
-        });
-        if self.show_playlist {
-            let builder = self.playlist_builder();
-            ctx.show_viewport_immediate(
-                egui::ViewportId::from_hash_of("rump-playlist"),
-                builder,
-                |ui, _class| {
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        self.playlist_ui(ui);
-                    });
-                },
-            );
-        }
-        if self.show_viz {
-            let builder = self.viz_builder();
-            ctx.show_viewport_immediate(
-                egui::ViewportId::from_hash_of("rump-visualizer"),
-                builder,
-                |ui, _class| {
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        self.viz_ui(ui);
-                    });
-                },
-            );
-        }
+        let panel_frame = egui::Frame::new().inner_margin(PANEL_MARGIN);
+        let content_height = egui::CentralPanel::default()
+            .frame(panel_frame)
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    ui.take_available_width();
+                    self.toolbar_ui(ui);
+                    self.widgets_ui(ui);
+                    ui.min_rect().height()
+                })
+                .inner
+            })
+            .inner
+            + 2.0 * PANEL_MARGIN;
+        self.sync_window_height(&ctx, content_height);
         ctx.request_repaint_after(Duration::from_millis(60));
     }
 }
