@@ -6,6 +6,7 @@
 pub mod audio;
 pub mod cache;
 pub mod commands;
+pub mod dislikes;
 pub mod engine;
 pub mod error;
 pub mod events;
@@ -24,6 +25,7 @@ pub mod util;
 
 pub use crate::audio::{AudioConfig, Progress, VizTap};
 pub use crate::commands::{dispatch, snapshot_json};
+pub use crate::dislikes::DislikedTracks;
 pub use crate::engine::{Engine, EngineOptions};
 pub use crate::error::{Result, RumpError};
 pub use crate::events::Event;

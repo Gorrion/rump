@@ -10,6 +10,7 @@ use tokio::task::JoinHandle;
 
 use crate::audio::{AudioCommand, AudioConfig, AudioNotice, Progress, VizTap, spawn_audio_worker};
 use crate::cache::StreamCache;
+use crate::dislikes::DislikedTracks;
 use crate::error::{Result, RumpError};
 use crate::events::Event;
 use crate::history::History;
@@ -91,6 +92,7 @@ struct Inner {
     state: Mutex<State>,
     settings: Mutex<Settings>,
     history: Mutex<History>,
+    disliked: Mutex<DislikedTracks>,
     yandex: Arc<YandexProvider>,
     local: Arc<LocalProvider>,
     cache: Arc<StreamCache>,
@@ -120,6 +122,7 @@ impl Engine {
         options.paths.ensure_dirs()?;
         let settings = Settings::load_from(&options.paths);
         let history = History::load(&options.paths.history_path());
+        let disliked = DislikedTracks::load(&options.paths.disliked_tracks_path());
         let local = Arc::new(LocalProvider::new(settings.music_dirs.clone()));
         let token_store = TokenStore::new(options.paths.token_path());
         let yandex = Arc::new(YandexProvider::new(token_store)?);
@@ -175,6 +178,7 @@ impl Engine {
             }),
             settings: Mutex::new(settings),
             history: Mutex::new(history),
+            disliked: Mutex::new(disliked),
             yandex,
             local,
             cache,
@@ -618,6 +622,7 @@ impl Engine {
         let track = lock(&self.inner.state).current.clone();
         let track = track.ok_or_else(|| RumpError::Invalid("no current track".into()))?;
         self.inner.yandex.dislike(&track).await?;
+        self.inner.remember_dislike(&track);
         self.inner.emit_message(MessageLevel::Info, "Dislike sent");
         Ok(())
     }
@@ -873,6 +878,33 @@ impl Inner {
             }
         }
         changed
+    }
+
+    fn remember_dislike(&self, track: &Track) -> bool {
+        let Some(track_id) = yandex_id_of(track) else {
+            return false;
+        };
+        let mut disliked = lock(&self.disliked);
+        if !disliked.insert(track_id) {
+            return false;
+        }
+        if let Err(err) = disliked.save(&self.paths.disliked_tracks_path()) {
+            tracing::warn!(error = %err, "failed to save disliked tracks");
+        }
+        true
+    }
+
+    fn without_disliked(&self, tracks: Vec<Track>) -> Vec<Track> {
+        let disliked = lock(&self.disliked);
+        if disliked.is_empty() {
+            return tracks;
+        }
+        tracks
+            .into_iter()
+            .filter(|track| {
+                yandex_id_of(track).is_none_or(|track_id| !disliked.contains(&track_id))
+            })
+            .collect()
     }
 
     fn clear_history(&self) {
@@ -1411,23 +1443,45 @@ impl Inner {
     }
 
     async fn start_wave(self: &Arc<Inner>, track_id: &str, autoplay: bool) -> Result<()> {
+        const WAVE_BATCHES: usize = 10;
         let (session_id, first) = self.yandex.start_wave_session(track_id).await?;
         if first.is_empty() {
             return Err(RumpError::Provider("wave returned no tracks".into()));
         }
         let mut queue_track = first.first().and_then(yandex_id_of);
         let mut seen: HashSet<String> = first.iter().map(|track| track.id.clone()).collect();
+        let mut initial = self.without_disliked(first);
+        let mut fetched = 1;
+        while initial.is_empty() && fetched < WAVE_BATCHES {
+            let Some(first_id) = queue_track.clone() else {
+                break;
+            };
+            let batch = self
+                .yandex
+                .fetch_wave_batch(&session_id, Some(&first_id))
+                .await?;
+            fetched += 1;
+            if batch.is_empty() {
+                break;
+            }
+            queue_track = batch.first().and_then(yandex_id_of);
+            seen.extend(batch.iter().map(|track| track.id.clone()));
+            initial = self.without_disliked(batch);
+        }
+        if initial.is_empty() {
+            return Err(RumpError::Provider("wave returned no tracks".into()));
+        }
         if autoplay {
-            self.play_tracks(first, Some(0), Some("wave".to_string()))
+            self.play_tracks(initial, Some(0), Some("wave".to_string()))
                 .await?;
         } else {
-            self.load_tracks(first, "wave")?;
+            self.load_tracks(initial, "wave")?;
         }
 
         let generation = self.lock_state().radio_generation;
         let inner = self.clone();
         tokio::spawn(async move {
-            for _ in 1..10 {
+            for _ in fetched..WAVE_BATCHES {
                 if inner.lock_state().radio_generation != generation {
                     break;
                 }
@@ -1453,6 +1507,7 @@ impl Inner {
                     .into_iter()
                     .filter(|track| seen.insert(track.id.clone()))
                     .collect();
+                let fresh = inner.without_disliked(fresh);
                 if fresh.is_empty() {
                     continue;
                 }
@@ -1484,13 +1539,29 @@ impl Inner {
         autoplay: bool,
     ) -> Result<()> {
         self.yandex.send_radio_started(station_id).await?;
-        let first = self.yandex.fetch_radio_batch(station_id, None).await?;
+        let mut last: Option<String> = None;
+        let mut first = Vec::new();
+        let mut fetched = 0;
+        while fetched < batches {
+            let batch = self
+                .yandex
+                .fetch_radio_batch(station_id, last.as_deref())
+                .await?;
+            fetched += 1;
+            if batch.is_empty() {
+                break;
+            }
+            last = batch.last().and_then(yandex_id_of);
+            first = self.without_disliked(batch);
+            if !first.is_empty() {
+                break;
+            }
+        }
         if first.is_empty() {
             return Err(RumpError::Provider(
                 "radio station returned no tracks".into(),
             ));
         }
-        let last_id = first.last().and_then(yandex_id_of);
         if autoplay {
             self.play_tracks(first, Some(0), Some(source.to_string()))
                 .await?;
@@ -1503,8 +1574,7 @@ impl Inner {
         let station = station_id.to_string();
         let source_label = source.to_string();
         tokio::spawn(async move {
-            let mut last = last_id;
-            for _ in 1..batches {
+            for _ in fetched..batches {
                 if inner.lock_state().radio_generation != generation {
                     break;
                 }
@@ -1523,6 +1593,10 @@ impl Inner {
                     break;
                 }
                 last = batch.last().and_then(yandex_id_of);
+                let batch = inner.without_disliked(batch);
+                if batch.is_empty() {
+                    continue;
+                }
                 let added = {
                     let mut state = inner.lock_state();
                     if state.radio_generation != generation
@@ -1590,6 +1664,10 @@ mod tests {
         })
     }
 
+    fn yandex_track(id: &str) -> Track {
+        Track::yandex(id, format!("Track {id}"), vec![], None, None, 0, None)
+    }
+
     #[tokio::test]
     async fn load_tracks_populates_queue_without_playback() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1648,6 +1726,36 @@ mod tests {
 
         let saved = Settings::load_from(&paths);
         assert_eq!(saved.equalizer, snapshot.equalizer);
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn disliked_tracks_are_persisted_and_filtered_from_wave_batches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::with_base(dir.path());
+        let mut options = EngineOptions::new(paths.clone());
+        options.force_null_audio = true;
+        let engine = Engine::new(options).await.expect("engine");
+
+        let keep = yandex_track("101");
+        let disliked = yandex_track("202");
+        let local = local_track(1);
+
+        assert!(!engine.inner.remember_dislike(&local));
+        assert!(engine.inner.remember_dislike(&disliked));
+        assert!(!engine.inner.remember_dislike(&disliked));
+
+        let batch = vec![keep.clone(), disliked, local.clone()];
+        assert_eq!(
+            engine.inner.without_disliked(batch.clone()),
+            vec![keep.clone(), local.clone()]
+        );
+        engine.shutdown().await;
+
+        let mut options = EngineOptions::new(paths);
+        options.force_null_audio = true;
+        let engine = Engine::new(options).await.expect("engine");
+        assert_eq!(engine.inner.without_disliked(batch), vec![keep, local]);
         engine.shutdown().await;
     }
 }

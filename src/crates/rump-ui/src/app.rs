@@ -249,6 +249,11 @@ const LYRICS_FONT_MIN: f32 = 11.0;
 const LYRICS_NEXT_FONT_RATIO: f32 = 0.8;
 const LYRICS_NEXT_FONT_MIN: f32 = 9.5;
 const LYRICS_LINE_HEIGHT_EM: f32 = 1.3;
+const LYRICS_PANEL_MARGIN: f32 = 8.0;
+const LYRICS_PANEL_PADDING: egui::Vec2 = egui::vec2(14.0, 8.0);
+const LYRICS_ACTION_SIZE: f32 = 18.0;
+const LYRICS_ACTION_GAP: f32 = 8.0;
+const LYRICS_ACTION_WIDTH: f32 = LYRICS_ACTION_SIZE + LYRICS_ACTION_GAP;
 
 #[derive(Debug, Clone, Default)]
 struct LyricsAnimation {
@@ -3511,22 +3516,22 @@ fn queue_follow_scroll_offset(
 }
 
 fn paint_lyrics_panel(clip: &egui::Painter, panel: egui::Rect) {
-    for (expand, radius, alpha) in [(6.0, 11.0, 6u8), (4.0, 9.0, 10), (2.0, 7.0, 16)] {
+    for (expand, radius, alpha) in [(6.0, 12.0, 22u8), (4.0, 10.0, 32), (2.0, 8.0, 44)] {
         clip.rect_filled(
             panel.expand(expand),
             radius,
-            Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+            Color32::from_rgba_unmultiplied(0, 0, 0, alpha),
         );
     }
     clip.rect_filled(
         panel,
-        5.0,
-        Color32::from_rgba_unmultiplied(250, 251, 255, 205),
+        6.0,
+        Color32::from_rgba_unmultiplied(9, 24, 17, 232),
     );
     clip.rect_stroke(
         panel,
-        5.0,
-        egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 175)),
+        6.0,
+        egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(96, 206, 140, 110)),
         egui::StrokeKind::Inside,
     );
 }
@@ -3556,13 +3561,15 @@ fn paint_lyrics_overlay(
     paint_plain_lyrics(ui, painter, inner, &text)
 }
 
-/// Small button in the bottom-right corner of the lyrics panel that opens the
+/// Small button in the trailing gutter of the lyrics panel that opens the
 /// full lyrics window.
 fn lyrics_full_button_ui(ui: &mut egui::Ui, panel: egui::Rect) -> bool {
-    let size = 16.0;
-    let inset = 3.0;
+    let content = panel.shrink2(LYRICS_PANEL_PADDING);
+    let size = LYRICS_ACTION_SIZE;
+    let top = (content.center().y - size / 2.0)
+        .clamp(content.top(), (content.bottom() - size).max(content.top()));
     let rect = egui::Rect::from_min_size(
-        panel.max - egui::vec2(size + inset, size + inset),
+        egui::pos2(content.right() - size, top),
         egui::vec2(size, size),
     );
     let response = ui.interact(
@@ -3573,17 +3580,27 @@ fn lyrics_full_button_ui(ui: &mut egui::Ui, panel: egui::Rect) -> bool {
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
     let fill = if pressed {
-        Color32::from_rgba_unmultiplied(18, 22, 28, 240)
+        Color32::from_rgba_unmultiplied(24, 84, 54, 250)
     } else if hovered {
-        Color32::from_rgba_unmultiplied(18, 22, 28, 205)
+        ACCENT
     } else {
-        Color32::from_rgba_unmultiplied(18, 22, 28, 140)
+        Color32::from_rgba_unmultiplied(38, 58, 47, 225)
     };
+    let border_alpha = if hovered { 200 } else { 110 };
     let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, fill);
+    painter.rect_filled(rect, 4.0, fill);
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(96, 206, 140, border_alpha),
+        ),
+        egui::StrokeKind::Inside,
+    );
     let c = rect.center();
-    let d = size * 0.26;
-    let stroke = egui::Stroke::new(1.4, Color32::from_rgb(245, 250, 255));
+    let d = size * 0.24;
+    let stroke = egui::Stroke::new(1.4, LCD_TITLE);
     let a = c + egui::vec2(-d, d);
     let b = c + egui::vec2(d, -d);
     painter.line_segment([a, b], stroke);
@@ -3598,7 +3615,7 @@ fn lyrics_full_button_ui(ui: &mut egui::Ui, panel: egui::Rect) -> bool {
 }
 
 fn lyric_color(alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(18, 22, 28, alpha)
+    Color32::from_rgba_unmultiplied(236, 255, 242, alpha)
 }
 
 /// Largest font size for a lyric line, driven by its length: short lines grow
@@ -3686,10 +3703,11 @@ fn paint_timed_lyrics(
     let current_text = &parsed.lines[index].text;
     let next_line = parsed.lines.get(index + 1);
     let row_gap = 3.0_f32;
-    let padding = egui::vec2(10.0, 5.0);
-    let max_size = inner.size() - egui::vec2(4.0, 4.0);
+    let bounds = inner.shrink2(egui::vec2(LYRICS_PANEL_MARGIN, LYRICS_PANEL_MARGIN));
+    let padding = LYRICS_PANEL_PADDING;
+    let max_size = bounds.size();
     let content_max = egui::vec2(
-        (max_size.x - padding.x * 2.0).max(24.0),
+        (max_size.x - padding.x * 2.0 - LYRICS_ACTION_WIDTH).max(24.0),
         (max_size.y - padding.y * 2.0).max(18.0),
     );
     let lines_in_panel = if next_line.is_some() {
@@ -3749,19 +3767,25 @@ fn paint_timed_lyrics(
         None => (end_width, end_height),
     };
     let panel_size = egui::vec2(
-        (content_width + padding.x * 2.0).min(max_size.x).max(24.0),
+        (content_width + padding.x * 2.0 + LYRICS_ACTION_WIDTH)
+            .min(max_size.x)
+            .max(24.0),
         (content_height + padding.y * 2.0).min(max_size.y).max(18.0),
     );
     let panel = egui::Rect::from_min_size(
-        egui::pos2(inner.center().x - panel_size.x / 2.0, inner.top() + 2.0),
+        egui::pos2(bounds.center().x - panel_size.x / 2.0, bounds.top()),
         panel_size,
     );
     let clip = painter.with_clip_rect(inner);
     paint_lyrics_panel(&clip, panel);
     let content_rect = panel.shrink2(padding);
-    let text_clip = painter.with_clip_rect(inner.intersect(content_rect));
-    let center_x = content_rect.center().x;
-    let top_y = content_rect.top();
+    let text_rect = egui::Rect::from_min_max(
+        content_rect.min,
+        egui::pos2(content_rect.right() - LYRICS_ACTION_WIDTH, content_rect.bottom()),
+    );
+    let text_clip = painter.with_clip_rect(inner.intersect(text_rect));
+    let center_x = text_rect.center().x;
+    let top_y = text_rect.top();
     if let Some((progress, prev_galley, prev_font)) = animated {
         let prev_size = prev_galley.size();
         let delta = prev_size.y + row_gap;
@@ -3808,7 +3832,7 @@ fn paint_timed_lyrics(
         current_font,
     );
     if let Some(next_galley) = next_galley
-        && top_y + current_size.y + row_gap < content_rect.bottom()
+        && top_y + current_size.y + row_gap < text_rect.bottom()
     {
         let next_x = center_x - next_size.map_or(0.0, |size| size.x) / 2.0;
         paint_lyric_galley(
@@ -3828,10 +3852,11 @@ fn paint_plain_lyrics(
     inner: egui::Rect,
     text: &str,
 ) -> Option<egui::Rect> {
-    let text_color = Color32::from_rgb(18, 22, 28);
-    let padding = egui::vec2(10.0, 5.0);
-    let max_size = inner.size() - egui::vec2(4.0, 4.0);
-    let wrap_width = (max_size.x - padding.x * 2.0).max(24.0);
+    let text_color = lyric_color(255);
+    let bounds = inner.shrink2(egui::vec2(LYRICS_PANEL_MARGIN, LYRICS_PANEL_MARGIN));
+    let padding = LYRICS_PANEL_PADDING;
+    let max_size = bounds.size();
+    let wrap_width = (max_size.x - padding.x * 2.0 - LYRICS_ACTION_WIDTH).max(24.0);
     let longest = text
         .lines()
         .max_by_key(|line| line.chars().count())
@@ -3841,27 +3866,29 @@ fn paint_plain_lyrics(
     let job = egui::text::LayoutJob::simple(text.to_string(), font, text_color, wrap_width);
     let galley = painter.layout_job(job);
     let galley_size = galley.size();
-    let desired = galley_size + padding * 2.0;
+    let desired = galley_size + padding * 2.0 + egui::vec2(LYRICS_ACTION_WIDTH, 0.0);
     let panel_size = egui::vec2(
         desired.x.min(max_size.x).max(24.0),
         desired.y.min(max_size.y).max(18.0),
     );
     let panel = egui::Rect::from_min_size(
-        egui::pos2(inner.center().x - panel_size.x / 2.0, inner.top() + 2.0),
+        egui::pos2(bounds.center().x - panel_size.x / 2.0, bounds.top()),
         panel_size,
     );
     let clip = painter.with_clip_rect(inner);
     paint_lyrics_panel(&clip, panel);
-    let inner_rect = panel.shrink2(padding);
-    if galley_size.y <= inner_rect.height() + 0.5 && galley_size.x <= inner_rect.width() + 0.5 {
-        let pos = egui::pos2(
-            inner_rect.center().x - galley_size.x / 2.0,
-            inner_rect.top(),
-        );
-        paint_lyric_galley(&clip, pos, &galley, text_color, font_size);
+    let content_rect = panel.shrink2(padding);
+    let text_rect = egui::Rect::from_min_max(
+        content_rect.min,
+        egui::pos2(content_rect.right() - LYRICS_ACTION_WIDTH, content_rect.bottom()),
+    );
+    let text_clip = painter.with_clip_rect(inner.intersect(text_rect));
+    if galley_size.y <= text_rect.height() + 0.5 && galley_size.x <= text_rect.width() + 0.5 {
+        let pos = egui::pos2(text_rect.center().x - galley_size.x / 2.0, text_rect.top());
+        paint_lyric_galley(&text_clip, pos, &galley, text_color, font_size);
     } else {
-        ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
-            ui.set_clip_rect(inner_rect);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+            ui.set_clip_rect(text_rect);
             egui::ScrollArea::vertical()
                 .id_salt("viz_lyrics_scroll")
                 .auto_shrink([false, false])

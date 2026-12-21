@@ -98,6 +98,10 @@ impl Paths {
         self.config_dir.join("history.json")
     }
 
+    pub fn disliked_tracks_path(&self) -> PathBuf {
+        self.config_dir.join("disliked_tracks.json")
+    }
+
     pub fn streams_cache_dir(&self) -> PathBuf {
         self.cache_dir.join("streams")
     }
