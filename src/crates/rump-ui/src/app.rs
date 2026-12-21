@@ -9,8 +9,7 @@ use rump_core::util::format_duration;
 use rump_core::{
     AlbumSummary, EqualizerSettings, HistoryEntry, HotkeysSettings, MessageLevel, PlaybackStatus,
     PlayerSnapshot, PlaylistSummary, QueueSnapshot, RepeatMode, SearchResponse, SearchResult,
-    SearchResultKind, Track, TrackSource, VizFrame, YANDEX_OAUTH_AUTHORIZE_URL,
-    normalize_token_input,
+    SearchResultKind, Track, TrackSource, VizFrame,
 };
 use serde_json::{Value, json};
 
@@ -19,7 +18,7 @@ use crate::hotkeys::{self, HotkeyAction, IN_APP_HOTKEYS};
 use crate::icons::{Icon, IconButton, paint_icon};
 use crate::prefs::{Language, RecentWave, SelectedPlaylist, UiState};
 use crate::state::{
-    Notice, Reply, SharedModel, SpawnedDaemon, UiCommand, Versions, lock_model, open_in_browser,
+    Notice, Reply, SharedModel, SpawnedDaemon, UiCommand, Versions, lock_model,
 };
 use crate::theme::*;
 use crate::tray::WindowAction;
@@ -39,6 +38,8 @@ const EQ_SEND_INTERVAL: Duration = Duration::from_millis(80);
 const QUEUE_ROW_HEIGHT: f32 = 21.0;
 const SETTINGS_SIDEBAR_WIDTH: f32 = 136.0;
 const SETTINGS_LANGUAGE_MATCH: &str = "Language Interface interface language locale translation";
+const SETTINGS_YANDEX_MATCH: &str =
+    "Yandex Music YM account connected connection logout log out sign in token";
 const SETTINGS_IN_APP_HEADER: &str = "In-app (window focused)";
 const SETTINGS_GLOBAL_HEADER: &str = "Global (X11)";
 const SETTINGS_GLOBAL_NOTE_ENABLED: &str = "Configured in settings.json (hotkeys)";
@@ -56,15 +57,17 @@ enum Tab {
 enum SettingsTab {
     Interface,
     Hotkeys,
+    Yandex,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 2] = [Self::Interface, Self::Hotkeys];
+    const ALL: [Self; 3] = [Self::Interface, Self::Hotkeys, Self::Yandex];
 
     fn label(self) -> &'static str {
         match self {
             Self::Interface => "Interface",
             Self::Hotkeys => "Hotkeys",
+            Self::Yandex => "Yandex",
         }
     }
 }
@@ -323,9 +326,7 @@ pub struct RumpApp {
     restore_pending: bool,
     yandex_configured_seen: bool,
 
-    login_rx: Option<Receiver<Reply>>,
-    login_prompt: bool,
-    login_input: String,
+
 
     seek_preview: Option<f32>,
     volume_preview: Option<u8>,
@@ -423,9 +424,7 @@ impl RumpApp {
             ui_state_path,
             restore_pending,
             yandex_configured_seen: false,
-            login_rx: None,
-            login_prompt: false,
-            login_input: String::new(),
+
             seek_preview: None,
             volume_preview: None,
             show_controls,
@@ -504,11 +503,6 @@ impl RumpApp {
             self.notices.pop_front();
         }
 
-        if self.snapshot.yandex_configured && self.login_prompt {
-            self.login_prompt = false;
-            self.login_input.clear();
-        }
-
         let polled = self.search_rx.as_ref().and_then(|rx| match rx.try_recv() {
             Ok(reply) => Some(Ok(reply)),
             Err(TryRecvError::Empty) => None,
@@ -556,7 +550,6 @@ impl RumpApp {
             self.restore_last_playlist();
         }
 
-        self.poll_login_reply();
         self.poll_lyrics();
         self.ensure_lyrics();
     }
@@ -1016,33 +1009,6 @@ impl RumpApp {
         send_cmd(&self.command_tx, "auth_clear", json!({}));
     }
 
-    fn poll_login_reply(&mut self) {
-        let polled = self.login_rx.as_ref().and_then(|rx| match rx.try_recv() {
-            Ok(reply) => Some(reply),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err("login worker stopped".to_string())),
-        });
-        let Some(polled) = polled else {
-            return;
-        };
-        self.login_rx = None;
-        match polled {
-            Ok(_) => {
-                self.login_prompt = false;
-                self.login_input.clear();
-                self.add_notice(MessageLevel::Info, "Yandex Music connected");
-                self.reset_playlists();
-                self.fetch_playlists();
-            }
-            Err(err) => {
-                self.add_notice(
-                    MessageLevel::Error,
-                    format!("Failed to save Yandex token: {err}"),
-                );
-            }
-        }
-    }
-
     fn add_notice(&mut self, level: MessageLevel, text: impl Into<String>) {
         self.notices.push_back(Notice {
             level,
@@ -1052,40 +1018,6 @@ impl RumpApp {
         while self.notices.len() > 12 {
             self.notices.pop_front();
         }
-    }
-
-    fn open_login_page(&mut self) {
-        match open_in_browser(YANDEX_OAUTH_AUTHORIZE_URL) {
-            Ok(()) => self.add_notice(
-                MessageLevel::Info,
-                "Log in in the browser, then paste the link or token here",
-            ),
-            Err(err) => self.add_notice(
-                MessageLevel::Error,
-                format!("{err}; open {YANDEX_OAUTH_AUTHORIZE_URL}"),
-            ),
-        }
-    }
-
-    fn save_login_token(&mut self) {
-        if self.login_rx.is_some() {
-            return;
-        }
-        let token = normalize_token_input(&self.login_input);
-        if token.is_empty() {
-            self.add_notice(
-                MessageLevel::Error,
-                "Paste the Yandex redirect link or token first",
-            );
-            return;
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.login_rx = Some(rx);
-        let _ = self.command_tx.send(UiCommand {
-            action: "auth_set".to_string(),
-            params: json!({ "token": token }),
-            reply: Some(tx),
-        });
     }
 
     fn start_search(&mut self) {
@@ -1615,6 +1547,7 @@ impl RumpApp {
             return;
         }
 
+        let parsed = with_estimated_timing(&parsed, self.snapshot.duration_ms);
         let position_ms = self.effective_position_ms();
         let active = if parsed.timed {
             lyric_line_index(&parsed.lines, position_ms)
@@ -1759,6 +1692,7 @@ impl RumpApp {
             match self.settings_tab {
                 SettingsTab::Interface => self.settings_interface_ui(ui, None),
                 SettingsTab::Hotkeys => self.settings_hotkeys_ui(ui, None),
+                SettingsTab::Yandex => self.settings_yandex_ui(ui),
             }
             return;
         };
@@ -1778,6 +1712,7 @@ impl RumpApp {
             match tab {
                 SettingsTab::Interface => self.settings_interface_ui(ui, filter),
                 SettingsTab::Hotkeys => self.settings_hotkeys_ui(ui, filter),
+                SettingsTab::Yandex => self.settings_yandex_ui(ui),
             }
             ui.add_space(4.0);
         }
@@ -1792,6 +1727,7 @@ impl RumpApp {
         }
         match tab {
             SettingsTab::Interface => terms_match(terms, SETTINGS_LANGUAGE_MATCH),
+            SettingsTab::Yandex => terms_match(terms, SETTINGS_YANDEX_MATCH),
             SettingsTab::Hotkeys => {
                 let in_app = terms_match(terms, SETTINGS_IN_APP_HEADER)
                     || IN_APP_HOTKEYS
@@ -1843,6 +1779,32 @@ impl RumpApp {
                 }
             });
         }
+    }
+
+    fn settings_yandex_ui(&mut self, ui: &mut egui::Ui) {
+        let configured = self.snapshot.yandex_configured;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 1.0);
+                ui.label(egui::RichText::new("Yandex Music").size(11.5));
+                let (status, color) = if configured {
+                    ("YM connected", OK_COLOR)
+                } else {
+                    ("Not connected", MUTED_COLOR)
+                };
+                ui.label(egui::RichText::new(status).size(9.5).color(color));
+            });
+            if configured {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("Log out").size(10.0)).small())
+                        .clicked()
+                    {
+                        self.logout_yandex();
+                    }
+                });
+            }
+        });
     }
 
     fn settings_hotkeys_ui(&mut self, ui: &mut egui::Ui, filter: Option<&[String]>) {
@@ -1966,22 +1928,45 @@ impl RumpApp {
             } else {
                 ERROR_COLOR
             };
-            let (_, hide, _) =
-                widget_frame(ui, "RUMP PLAYER", Some(led), |ui| self.controls_ui(ui));
+            let (_, hide, _) = widget_frame(
+                ui,
+                "RUMP PLAYER",
+                Some(led),
+                |_| {},
+                |ui| self.controls_ui(ui),
+            );
             if hide {
                 self.show_controls = false;
                 self.persist_visibility();
             }
         }
         if self.show_playlist {
-            let (_, hide, _) = widget_frame(ui, "PLAYLIST", None, |ui| self.playlist_ui(ui));
+            let mut requested_service = None;
+            let current_service = self.service;
+            let yandex_configured = self.snapshot.yandex_configured;
+            let (_, hide, _) = widget_frame(
+                ui,
+                "PLAYLIST",
+                None,
+                |ui| {
+                    ui.add_space(6.0);
+                    requested_service = service_tabs_ui(ui, current_service, yandex_configured);
+                },
+                |ui| self.playlist_ui(ui),
+            );
+            if let Some(service) = requested_service {
+                self.service = service;
+                self.selection.clear();
+                self.reset_search_tree();
+            }
             if hide {
                 self.show_playlist = false;
                 self.persist_visibility();
             }
         }
         if self.show_viz {
-            let (_, hide, _) = widget_frame(ui, "VISUALIZER", None, |ui| self.viz_ui(ui));
+            let (_, hide, _) =
+                widget_frame(ui, "VISUALIZER", None, |_| {}, |ui| self.viz_ui(ui));
             if hide {
                 self.show_viz = false;
                 self.persist_visibility();
@@ -1993,7 +1978,7 @@ impl RumpApp {
             } else {
                 BUTTON_DISABLED
             };
-            let (_, hide, _) = widget_frame(ui, "EQUALIZER", Some(led), |ui| {
+            let (_, hide, _) = widget_frame(ui, "EQUALIZER", Some(led), |_| {}, |ui| {
                 self.equalizer_widget_ui(ui)
             });
             if hide {
@@ -2316,64 +2301,43 @@ impl RumpApp {
             |ui| {
                 ui.set_min_size(egui::vec2(width, height));
                 ui.set_max_height(height);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (service, label) in [(Service::Yandex, "Yandex"), (Service::Local, "Local")]
-                    {
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new(label).size(10.5))
-                                    .selected(self.service == service)
-                                    .small(),
-                            )
-                            .clicked()
-                            && self.service != service
-                        {
-                            self.service = service;
-                            self.selection.clear();
-                            self.reset_search_tree();
+                let show_tabs = self.service == Service::Local || self.snapshot.yandex_configured;
+                if show_tabs {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let service = self.service;
+                        let queue_len = self
+                            .queue
+                            .tracks
+                            .iter()
+                            .filter(|track| track_matches_service(track, service))
+                            .count();
+                        let history_len = self
+                            .history
+                            .iter()
+                            .filter(|entry| track_matches_service(&entry.track, service))
+                            .count();
+                        let tabs = [
+                            (Tab::Queue, format!("Queue ({queue_len})")),
+                            (Tab::Search, "Search".to_string()),
+                            (Tab::History, format!("History ({history_len})")),
+                        ];
+                        for (tab, label) in tabs {
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new(label).size(10.5))
+                                        .selected(self.tab == tab)
+                                        .small(),
+                                )
+                                .clicked()
+                            {
+                                self.tab = tab;
+                                self.selection.clear();
+                            }
                         }
-                    }
-                });
-                ui.separator();
-                if self.service == Service::Yandex {
-                    self.yandex_service_ui(ui);
+                    });
                     ui.separator();
                 }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let service = self.service;
-                    let queue_len = self
-                        .queue
-                        .tracks
-                        .iter()
-                        .filter(|track| track_matches_service(track, service))
-                        .count();
-                    let history_len = self
-                        .history
-                        .iter()
-                        .filter(|entry| track_matches_service(&entry.track, service))
-                        .count();
-                    let tabs = [
-                        (Tab::Queue, format!("Queue ({queue_len})")),
-                        (Tab::Search, "Search".to_string()),
-                        (Tab::History, format!("History ({history_len})")),
-                    ];
-                    for (tab, label) in tabs {
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new(label).size(10.5))
-                                    .selected(self.tab == tab)
-                                    .small(),
-                            )
-                            .clicked()
-                        {
-                            self.tab = tab;
-                            self.selection.clear();
-                        }
-                    }
-                });
-                ui.separator();
                 let spacing = ui.spacing().item_spacing.y;
                 let content_height = (ui.available_height() - grip_height - spacing).max(16.0);
                 let content_width = ui.available_width();
@@ -2383,10 +2347,14 @@ impl RumpApp {
                     |ui| {
                         ui.set_min_height(content_height);
                         ui.set_max_height(content_height);
-                        match self.tab {
-                            Tab::Queue => self.queue_tab(ui),
-                            Tab::Search => self.search_tab(ui),
-                            Tab::History => self.history_tab(ui),
+                        if show_tabs {
+                            match self.tab {
+                                Tab::Queue => self.queue_tab(ui),
+                                Tab::Search => self.search_tab(ui),
+                                Tab::History => self.history_tab(ui),
+                            }
+                        } else {
+                            self.yandex_login_ui(ui);
                         }
                     },
                 );
@@ -2397,24 +2365,17 @@ impl RumpApp {
         );
     }
 
-    fn yandex_service_ui(&mut self, ui: &mut egui::Ui) {
-        let configured = self.snapshot.yandex_configured;
+    fn yandex_login_ui(&mut self, ui: &mut egui::Ui) {
         let login_pending = self.snapshot.yandex_login_pending;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if configured {
-                if ui
-                    .add(egui::Button::new(egui::RichText::new("Log out").size(10.0)).small())
-                    .clicked()
-                {
-                    self.logout_yandex();
-                }
+        if login_pending {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add(egui::Spinner::new().size(12.0));
                 ui.label(
-                    egui::RichText::new("YM connected")
+                    egui::RichText::new("Waiting for browser sign-in...")
                         .size(10.0)
-                        .color(OK_COLOR),
+                        .color(MUTED_COLOR),
                 );
-            } else if login_pending {
                 if ui
                     .add(egui::Button::new(egui::RichText::new("Cancel").size(10.0)).small())
                     .on_hover_text("Cancel the browser sign-in")
@@ -2422,74 +2383,23 @@ impl RumpApp {
                 {
                     send_cmd(&self.command_tx, "auth_login_cancel", json!({}));
                 }
-                ui.label(
-                    egui::RichText::new("Waiting for browser sign-in...")
-                        .size(10.0)
-                        .color(MUTED_COLOR),
-                );
-            } else {
-                let login_clicked = ui
-                    .add(egui::Button::new(egui::RichText::new("Login").size(10.0)).small())
-                    .on_hover_text(
-                        "Opens a browser window for Yandex sign-in and connects automatically",
-                    )
-                    .clicked();
-                let paste_clicked = ui
-                    .add(egui::Button::new(egui::RichText::new("Paste").size(10.0)).small())
-                    .on_hover_text("Manually paste a redirect link or token")
-                    .clicked();
-                if login_clicked {
-                    self.login_prompt = false;
-                    send_cmd(&self.command_tx, "auth_login_start", json!({}));
-                    self.add_notice(
-                        MessageLevel::Info,
-                        "Opening Yandex sign-in in a browser window...",
-                    );
-                } else if paste_clicked {
-                    self.login_prompt = !self.login_prompt;
-                } else if !self.login_prompt {
-                    ui.label(
-                        egui::RichText::new("YM not connected")
-                            .size(10.0)
-                            .color(DISABLED_COLOR),
-                    );
-                }
-            }
-        });
-        if !configured && !login_pending && self.login_prompt {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
-                let width = (ui.available_width() - 80.0).max(80.0);
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.login_input)
-                        .hint_text("Paste redirect link or token")
-                        .desired_width(width)
-                        .font(egui::TextStyle::Small),
-                );
-                let mut submit = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui
-                    .add_enabled(
-                        self.login_rx.is_none(),
-                        egui::Button::new(egui::RichText::new("Save").size(10.0)).small(),
-                    )
-                    .clicked()
-                {
-                    submit = true;
-                }
-                if ui
-                    .add(egui::Button::new(egui::RichText::new("Open").size(10.0)).small())
-                    .on_hover_text("Open the Yandex login page in your browser")
-                    .clicked()
-                {
-                    self.open_login_page();
-                }
-                if submit {
-                    self.save_login_token();
-                }
             });
+            return;
         }
-        self.yandex_playlist_picker_ui(ui, configured);
+        if ui
+            .add(
+                egui::Button::new(egui::RichText::new("Log In").size(11.5).strong())
+                    .min_size(egui::vec2(84.0, 24.0)),
+            )
+            .on_hover_text("Opens a browser window for Yandex sign-in and connects automatically")
+            .clicked()
+        {
+            send_cmd(&self.command_tx, "auth_login_start", json!({}));
+            self.add_notice(
+                MessageLevel::Info,
+                "Opening Yandex sign-in in a browser window...",
+            );
+        }
     }
 
     fn yandex_playlist_picker_ui(&mut self, ui: &mut egui::Ui, configured: bool) {
@@ -2724,6 +2634,10 @@ impl RumpApp {
 
     fn queue_tab(&mut self, ui: &mut egui::Ui) {
         let service = self.service;
+        if service == Service::Yandex {
+            let configured = self.snapshot.yandex_configured;
+            self.yandex_playlist_picker_ui(ui, configured);
+        }
         {
             let entries: Vec<(usize, &Track)> = self
                 .queue
@@ -3398,11 +3312,12 @@ impl RumpApp {
                 });
         if show_lyrics {
             let position_ms = self.effective_position_ms();
+            let parsed = with_estimated_timing(&self.lyrics_parsed, self.snapshot.duration_ms);
             if let Some(panel) = paint_lyrics_overlay(
                 ui,
                 &painter,
                 inner,
-                &self.lyrics_parsed,
+                &parsed,
                 position_ms,
                 &mut self.lyrics_anim,
             ) && lyrics_full_button_ui(ui, panel)
@@ -3510,6 +3425,39 @@ fn is_lyrics_metadata_tag(content: &str) -> bool {
         key.trim(),
         "ar" | "al" | "ti" | "by" | "offset" | "re" | "ve" | "length" | "au" | "lyricist"
     )
+}
+
+/// Gives plain (untimed) lyrics a coarse timeline spread over the track
+/// duration so the overlay and lyrics window can still follow the song.
+fn with_estimated_timing(parsed: &ParsedLyrics, duration_ms: u64) -> ParsedLyrics {
+    if parsed.timed || duration_ms == 0 || parsed.lines.is_empty() {
+        return parsed.clone();
+    }
+    let lyric_lines: Vec<&LyricLine> = parsed
+        .lines
+        .iter()
+        .filter(|line| !is_section_header(&line.text))
+        .collect();
+    let source = if lyric_lines.is_empty() {
+        parsed.lines.iter().collect::<Vec<_>>()
+    } else {
+        lyric_lines
+    };
+    let count = source.len() as u64;
+    let lines = source
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| LyricLine {
+            time_ms: duration_ms.saturating_mul(index as u64) / count,
+            text: line.text.clone(),
+        })
+        .collect();
+    ParsedLyrics { timed: true, lines }
+}
+
+fn is_section_header(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.len() > 2 && trimmed.starts_with('[') && trimmed.ends_with(']')
 }
 
 fn lyric_line_index(lines: &[LyricLine], position_ms: u64) -> Option<usize> {
@@ -3942,6 +3890,7 @@ fn widget_frame<R>(
     ui: &mut egui::Ui,
     title: &str,
     led: Option<Color32>,
+    header: impl FnOnce(&mut egui::Ui),
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> (R, bool, egui::Rect) {
     let mut hide = false;
@@ -3965,6 +3914,7 @@ fn widget_frame<R>(
                     .size(10.5)
                     .color(MUTED_COLOR),
             );
+            header(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(IconButton::new(Icon::Hide, egui::vec2(18.0, 15.0)).tooltip("Hide widget"))
@@ -4082,7 +4032,6 @@ impl eframe::App for RumpApp {
             || self.volume_preview.is_some()
             || self.searching
             || !self.notices.is_empty()
-            || self.login_rx.is_some()
             || self.playlists_rx.is_some()
             || !self.search_loads.is_empty()
             || self
@@ -4104,6 +4053,8 @@ impl Drop for RumpApp {
     fn drop(&mut self) {
         self.flush_window_size();
         self.persist_visibility();
+        // Closing the UI must silence an independently running daemon as well.
+        let _ = rump_core::call_discard(&self.socket, "stop", &Value::Null);
         // Explicitly drop the spawned daemon first so it shuts down before the rest of the UI.
         self.spawned_daemon.take();
     }
@@ -4137,6 +4088,37 @@ fn terms_match(terms: &[String], haystack: &str) -> bool {
 
 fn hotkey_matches(terms: &[String], keys: &str, description: &str) -> bool {
     terms_match(terms, &format!("{keys} {description}"))
+}
+
+fn service_tabs_ui(
+    ui: &mut egui::Ui,
+    current: Service,
+    yandex_configured: bool,
+) -> Option<Service> {
+    let mut requested = None;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (service, label) in [(Service::Yandex, "Yandex"), (Service::Local, "Local")] {
+            let response = ui.add(
+                egui::Button::new(egui::RichText::new(label).size(10.0))
+                    .selected(current == service)
+                    .small(),
+            );
+            let response = if service == Service::Yandex {
+                if yandex_configured {
+                    response.on_hover_text("YM connected")
+                } else {
+                    response.on_hover_text("Yandex Music is not connected")
+                }
+            } else {
+                response
+            };
+            if response.clicked() && current != service {
+                requested = Some(service);
+            }
+        }
+    });
+    requested
 }
 
 fn settings_tab_row(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
@@ -4718,6 +4700,31 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["Line one", "[Chorus]", "Line two"]
         );
+    }
+
+    #[test]
+    fn estimates_timing_for_plain_lyrics_from_duration() {
+        let parsed = parse_lyrics("One\n[Verse 1]\nTwo\n[Chorus]\nThree");
+        let timed = with_estimated_timing(&parsed, 12_000);
+        assert!(timed.timed);
+        assert_eq!(
+            timed
+                .lines
+                .iter()
+                .map(|line| (line.time_ms, line.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(0, "One"), (4_000, "Two"), (8_000, "Three")]
+        );
+        assert_eq!(lyric_line_index(&timed.lines, 4_500), Some(1));
+        assert_eq!(lyric_line_index(&timed.lines, 11_000), Some(2));
+    }
+
+    #[test]
+    fn keeps_plain_lyrics_when_duration_unknown_or_already_timed() {
+        let plain = parse_lyrics("One\nTwo");
+        assert!(!with_estimated_timing(&plain, 0).timed);
+        let timed = parse_lyrics("[00:01.00]One\n[00:03.00]Two");
+        assert_eq!(with_estimated_timing(&timed, 10_000), timed);
     }
 
     #[test]
