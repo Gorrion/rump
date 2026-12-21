@@ -328,6 +328,21 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<D
             Ok(Reply::State(engine.snapshot()))
         }
         "playlists" | "user_playlists" => to_json(&engine.user_playlists().await?),
+        "chart" | "setChart" => {
+            let chart_type = params
+                .str("chart_type")
+                .or_else(|| params.str("type"))
+                .or_else(|| params.str("chart"))
+                .map(str::trim)
+                .filter(|chart_type| !chart_type.is_empty())
+                .ok_or_else(|| RumpError::Invalid("missing parameter 'chart_type'".into()))?;
+            if params.bool("autoplay", true) {
+                engine.chart(chart_type).await?;
+            } else {
+                engine.load_chart(chart_type).await?;
+            }
+            Ok(Reply::State(engine.snapshot()))
+        }
         "playlist_add_track" | "add_to_playlist" => {
             let uid = params
                 .id_str("uid")

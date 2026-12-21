@@ -510,6 +510,18 @@ impl Engine {
         self.inner.load_tracks(tracks, "playlist")
     }
 
+    pub async fn chart(&self, chart_type: &str) -> Result<()> {
+        let tracks = self.inner.chart_tracks(chart_type).await?;
+        self.inner
+            .play_tracks(tracks, Some(0), Some("chart".into()))
+            .await
+    }
+
+    pub async fn load_chart(&self, chart_type: &str) -> Result<()> {
+        let tracks = self.inner.chart_tracks(chart_type).await?;
+        self.inner.load_tracks(tracks, "chart")
+    }
+
     pub async fn user_playlists(&self) -> Result<Vec<PlaylistSummary>> {
         self.inner.yandex.fetch_user_playlists().await
     }
@@ -1338,6 +1350,14 @@ impl Inner {
         let tracks = self.yandex.fetch_playlist_tracks(uid, kind).await?;
         if tracks.is_empty() {
             return Err(RumpError::NotFound("playlist is empty".into()));
+        }
+        Ok(tracks)
+    }
+
+    async fn chart_tracks(&self, chart_type: &str) -> Result<Vec<Track>> {
+        let tracks = self.yandex.fetch_chart_tracks(chart_type).await?;
+        if tracks.is_empty() {
+            return Err(RumpError::NotFound("chart is empty".into()));
         }
         Ok(tracks)
     }

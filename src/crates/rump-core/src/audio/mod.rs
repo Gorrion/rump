@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 mod alsa;
+#[cfg(target_os = "macos")]
+mod coreaudio;
 mod decoder;
 mod equalizer;
 mod output;
@@ -20,6 +22,8 @@ use crate::model::{EqualizerSettings, Track};
 
 #[cfg(target_os = "linux")]
 pub use self::alsa::AlsaOutput;
+#[cfg(target_os = "macos")]
+pub use self::coreaudio::CoreAudioOutput;
 pub use self::decoder::{FileDecoder, probe_duration_ms};
 pub use self::equalizer::Equalizer;
 pub use self::output::{AudioOutput, NullOutput};
@@ -34,19 +38,20 @@ pub fn open_platform_output(
 ) -> crate::error::Result<(Box<dyn AudioOutput>, &'static str)> {
     #[cfg(target_os = "linux")]
     {
-        Ok((
-            Box::new(AlsaOutput::open(device, sample_rate)?),
-            "alsa",
-        ))
+        Ok((Box::new(AlsaOutput::open(device, sample_rate)?), "alsa"))
     }
     #[cfg(windows)]
     {
+        Ok((Box::new(WinMmOutput::open(device, sample_rate)?), "winmm"))
+    }
+    #[cfg(target_os = "macos")]
+    {
         Ok((
-            Box::new(WinMmOutput::open(device, sample_rate)?),
-            "winmm",
+            Box::new(CoreAudioOutput::open(device, sample_rate)?),
+            "coreaudio",
         ))
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let _ = (device, sample_rate);
         Err(crate::error::RumpError::Audio(

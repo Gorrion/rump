@@ -292,12 +292,13 @@ pub fn socket_connectable(socket: &Path) -> bool {
     connect_blocking(socket).is_ok()
 }
 
-/// Opens an HTTPS URL in the default browser via `xdg-open`/`gio` or the Windows shell.
+/// Opens an HTTPS URL in the default browser via `xdg-open`/`gio`, the macOS `open`
+/// command, or the Windows shell.
 pub fn open_in_browser(url: &str) -> Result<(), String> {
     if !url.starts_with("https://") {
         return Err("refusing to open a non-HTTPS URL".to_string());
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     let spawned = ProcessCommand::new("xdg-open")
         .arg(url)
         .stdin(Stdio::null())
@@ -313,6 +314,13 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
                 .stderr(Stdio::null())
                 .spawn()
         });
+    #[cfg(target_os = "macos")]
+    let spawned = ProcessCommand::new("open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
     #[cfg(windows)]
     let spawned = ProcessCommand::new("cmd")
         .args(["/C", "start", "", url])

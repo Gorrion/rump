@@ -2,7 +2,7 @@
 
 **English** | [Русский](#russian)
 
-> Headless-first music player for Linux in Rust with a compact egui desktop frontend.
+> Headless-first music player for desktop Linux, Windows, and macOS in Rust with a compact egui desktop frontend.
 
 ![Rump desktop app](src/docs/screenshot.png)
 
@@ -13,7 +13,7 @@
 <a id="english"></a>
 ## English
 
-Rump is a headless-first Rust audio player for Linux. A display-free daemon (`rumpd`) owns decoding, audio output, the queue, providers, caching, FFT analysis, and external interfaces, while an optional compact `egui` frontend (`rump-ui`) mirrors its state over a local Unix socket. Rump ports the practical feature set of `yaamp` — local playback, Yandex Music, radio, likes, playlists, lyrics, history, search, and caching — without Winamp `.wsz` skins or Winamp-style bitmap UI clones.
+Rump is a headless-first Rust audio player for desktop Linux, with Windows and macOS builds. A display-free daemon (`rumpd`) owns decoding, audio output, the queue, providers, caching, FFT analysis, and external interfaces, while an optional compact `egui` frontend (`rump-ui`) mirrors its state over a local Unix socket (a loopback port file on Windows). Rump ports the practical feature set of `yaamp` — local playback, Yandex Music, radio, likes, playlists, lyrics, history, search, and caching — without Winamp `.wsz` skins or Winamp-style bitmap UI clones.
 
 ### Highlights
 
@@ -25,7 +25,7 @@ Rump is a headless-first Rust audio player for Linux. A display-free daemon (`ru
 - **Minimal UI** — one compact window with hideable Controls, Playlist, Visualizer, and Equalizer widgets; window size and widget visibility are restored between runs.
 - **Desktop integration** — StatusNotifierItem tray, MPRIS D-Bus service, in-app shortcuts, configurable X11 global hotkeys, optional always-on-top mode, and automatic user `.desktop` entry installation.
 - **Automation** — Unix-socket NDJSON IPC, optional `yaamp`-compatible `127.0.0.1` HTTP API, and a full CLI (`rump`).
-- **Headless-friendly** — `rump-core` and `rump-cli` have no GUI or display dependency; ALSA is loaded dynamically and falls back to a realtime-paced Null output.
+- **Headless-friendly** — `rump-core` and `rump-cli` have no GUI or display dependency; audio backends (ALSA on Linux, WinMM on Windows, CoreAudio on macOS) fall back to a realtime-paced Null output when unavailable.
 
 ### Architecture
 
@@ -48,7 +48,7 @@ Core modules under `crates/rump-core/src`:
 | Module | Responsibility |
 | --- | --- |
 | `audio/decoder.rs` | Symphonia decoding (MP3, AAC/M4A, FLAC, OGG/Vorbis, WAV) |
-| `audio/output.rs`, `audio/alsa.rs` | `AudioOutput` trait; dynamic `dlopen` of `libasound.so.2`, plus realtime-paced Null fallback |
+| `audio/output.rs`, `audio/alsa.rs`, `audio/winmm.rs`, `audio/coreaudio.rs` | `AudioOutput` trait; dynamic `dlopen` of `libasound.so.2` (Linux), WinMM `waveOut` (Windows), CoreAudio `AudioQueue` (macOS), plus realtime-paced Null fallback |
 | `audio/worker.rs` | Audio thread: decode → equalizer → visualization analysis → PCM output; seek/pause/stop |
 | `audio/equalizer.rs` | RBJ peaking biquad 10-band EQ DSP applied to decoded PCM |
 | `audio/viz.rs` | 2048-point Hamming-windowed FFT (hop 1024), 64 log-spaced bands (40–16000 Hz), 128-point waveform, peak |
@@ -63,7 +63,7 @@ Core modules under `crates/rump-core/src`:
 
 ### Requirements and build
 
-Requires Linux and Rust (the toolchain is pinned by `rust-toolchain.toml`). For real audio output, the runtime library `libasound.so.2` is needed; ALSA headers are not required at build time.
+Requires Rust (the toolchain is pinned by `rust-toolchain.toml`). Linux, Windows (MinGW target), and macOS builds are supported. On Linux, real audio output needs the runtime library `libasound.so.2`; ALSA headers are not required at build time. Windows uses WinMM and macOS links the system `AudioToolbox` framework, so no extra audio dependencies are needed there.
 
 ```sh
 cargo build --workspace
@@ -94,7 +94,7 @@ cargo build --release --workspace
 
 Environment variables: `RUMP_SOCKET`, `RUMP_AUDIO_DEVICE`, `RUMP_AUDIO_NULL=1` (force Null output), `RUMP_YM_TOKEN` / `YANDEX_MUSIC_TOKEN` (Yandex token), `RUMP_LOGIN_BROWSER` (browser binary for login).
 
-Audio backend selection: dynamic ALSA using `--audio-device` / `$RUMP_AUDIO_DEVICE`; if ALSA is unavailable, or `--null-audio` / `RUMP_AUDIO_NULL=1` is set, playback falls back to a realtime-paced Null output so the queue, position, events, equalizer, and visualizer still work.
+Audio backend selection: dynamic ALSA using `--audio-device` / `$RUMP_AUDIO_DEVICE` on Linux, WinMM on Windows, and CoreAudio on macOS; if the native backend is unavailable, or `--null-audio` / `RUMP_AUDIO_NULL=1` is set, playback falls back to a realtime-paced Null output so the queue, position, events, equalizer, and visualizer still work.
 
 The UI reconnects automatically if the daemon restarts, shuts down a daemon it spawned when the UI exits, and leaves an independently started `rumpd` running. On startup `rump-ui` installs or updates the user desktop entry (`~/.local/share/applications/rump.desktop`).
 
@@ -138,7 +138,7 @@ With a StatusNotifier host available, the tray icon shows a now-playing tooltip 
 
 ### Yandex Music authentication
 
-- **Browser login (recommended)** — click **Login** in the UI or run `rump auth login`. Rump launches a Chromium-family browser (`google-chrome`, `chromium`, `brave-browser`, `microsoft-edge`, `vivaldi`, or `yandex-browser`; override with `RUMP_LOGIN_BROWSER`) using a private profile under `$XDG_CONFIG_HOME/rump/browser-login-profile` (`0700`). After sign-in, the `#access_token=...` redirect is captured automatically, the token is saved atomically to the private token file (`0600`), and the provider reloads. The UI shows **Waiting for browser sign-in...** with a **Cancel** button while waiting.
+- **Browser login (recommended)** — click **Login** in the UI or run `rump auth login`. Rump launches a Chromium-family browser (`google-chrome`, `chromium`, `brave-browser`, `microsoft-edge`, `vivaldi`, or `yandex-browser`; `/Applications` app bundles on macOS; override with `RUMP_LOGIN_BROWSER`) using a private profile under `$XDG_CONFIG_HOME/rump/browser-login-profile` (`0700`). After sign-in, the `#access_token=...` redirect is captured automatically, the token is saved atomically to the private token file (`0600`), and the provider reloads. The UI shows **Waiting for browser sign-in...** with a **Cancel** button while waiting.
 - **Paste / manual fallback** — use **Paste** in the UI or `rump auth set` with a `music.yandex.ru` redirect URL containing `#access_token=...` or a raw token. `rump auth set` reads stdin when no argument is given, avoiding shell history.
 
 Token resolution order:
@@ -218,6 +218,8 @@ Responses use the `yaamp` envelope `{"success": bool, "message"?: string, "error
 - `$XDG_CACHE_HOME/rump/streams/` — cached remote track downloads (atomic `.part` write then rename)
 - `$XDG_RUNTIME_DIR/rump/rumpd.sock` — IPC socket (`0600`, removed on clean shutdown)
 
+On Windows these live under `%APPDATA%\Rump` and `%LOCALAPPDATA%\Rump` (IPC via `rumpd.port` in the temp directory); on macOS under `~/Library/Application Support/Rump` and `~/Library/Caches/Rump` (IPC socket at `/tmp/rump-<uid>/rumpd.sock` or the system temp directory).
+
 ### Visualization pipeline
 
 The audio worker pushes decoded PCM through the equalizer, then updates a circular analysis window. Every 1024 samples it computes a 2048-point Hamming-windowed FFT, maps magnitudes into 64 logarithmic bands (40–16000 Hz), derives a 128-point waveform and peak, and publishes the frame through the engine's throttled `viz` event. `rump-ui` renders directly from those events; the same snapshot is exposed through IPC (`viz`) and HTTP (`/api/viz`).
@@ -244,13 +246,15 @@ DISPLAY=:99 ./target/debug/rump-ui --no-spawn
 
 ### Packaging and releases
 
-Build all release assets (Linux `.deb`, `.rpm`, `.tar.gz`, `.AppImage`; Windows portable `.zip` and NSIS `-setup.exe`):
+Build all release assets (Linux `.deb`, `.rpm`, `.tar.gz`, `.AppImage`; Windows portable `.zip` and NSIS `-setup.exe`; macOS `.zip` and `.dmg` containing `Rump.app`):
 
 ```sh
 ./packaging/build-all.sh
 ```
 
-Individual builders: `./packaging/linux/build-linux.sh` and `./packaging/windows/build-windows.sh` (set `SKIP_BUILD=1` to reuse existing release binaries, or `DIST_DIR` to change the output directory). Artifacts are written to `dist/`. Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds the same assets on Ubuntu and attaches them to a GitHub Release.
+`build-all.sh` builds Linux and Windows assets on Linux; on macOS it runs the macOS builder.
+
+Individual builders: `./packaging/linux/build-linux.sh`, `./packaging/windows/build-windows.sh`, and `./packaging/macos/build-macos.sh` (set `SKIP_BUILD=1` to reuse existing release binaries, or `DIST_DIR` to change the output directory). The macOS builder must run on macOS (it uses `lipo`, `sips`, `iconutil`, `codesign`, `hdiutil`); it defaults to the host architecture and produces `Rump-<version>-macos-<arch>.{zip,dmg}`, or a universal build when `MACOS_TARGETS="aarch64-apple-darwin x86_64-apple-darwin"`. It ad-hoc signs the bundle unless `CODESIGN_IDENTITY` is set, and bundles `rump-ui`, `rumpd`, and `rump` inside `Rump.app/Contents/MacOS`. Artifacts are written to `dist/`. Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds the same assets on Ubuntu (Linux, Windows) and macOS runners and attaches them to a GitHub Release.
 
 ### Linux notes and limitations
 
@@ -262,12 +266,19 @@ Individual builders: `./packaging/linux/build-linux.sh` and `./packaging/windows
 - Remote streams are cached by URL digest on disk; partial-range streaming is not implemented. Streams for Yandex Music are resolved for the configured account and cached locally.
 - Playback truth stays in the core; the UI mirrors snapshots and events. Queue selection in the UI is interaction-only.
 
+### macOS notes
+
+- Audio uses CoreAudio `AudioQueue` via the system `AudioToolbox` framework; the `--audio-device` value is currently ignored and the default output device is used.
+- The tray, X11 global hotkeys, MPRIS, and `.desktop` integration are Linux-only; on macOS those are disabled and the window works as a regular app with in-app shortcuts.
+- The app bundle is ad-hoc signed unless `CODESIGN_IDENTITY` is provided, so macOS Gatekeeper may require right-click → **Open** on first launch (or clearing the quarantine attribute).
+- Config and cache live in `~/Library/Application Support/Rump` and `~/Library/Caches/Rump`.
+
 ---
 
 <a id="russian"></a>
 ## Русский
 
-Rump — это headless-first аудиоплеер для Linux, написанный на Rust. Демон без графической зависимости (`rumpd`) отвечает за декодирование, звуковой вывод, очередь, провайдеров, кеширование, FFT-анализ и внешние интерфейсы, а опциональный компактный фронтенд на `egui` (`rump-ui`) отражает его состояние через локальный Unix-сокет. Rump переносит практичную функциональность `yaamp` — локальное воспроизведение, Yandex Music, радио, лайки, плейлисты, тексты песен, историю, поиск и кеширование — без скинов Winamp `.wsz` и клонов растрового интерфейса Winamp.
+Rump — это headless-first аудиоплеер на Rust для настольных Linux, Windows и macOS. Демон без графической зависимости (`rumpd`) отвечает за декодирование, звуковой вывод, очередь, провайдеров, кеширование, FFT-анализ и внешние интерфейсы, а опциональный компактный фронтенд на `egui` (`rump-ui`) отражает его состояние через локальный Unix-сокет (на Windows — через файл с loopback-портом). Rump переносит практичную функциональность `yaamp` — локальное воспроизведение, Yandex Music, радио, лайки, плейлисты, тексты песен, историю, поиск и кеширование — без скинов Winamp `.wsz` и клонов растрового интерфейса Winamp.
 
 ### Возможности
 
@@ -279,7 +290,7 @@ Rump — это headless-first аудиоплеер для Linux, написан
 - **Минималистичный интерфейс** — одно компактное окно со скрываемыми виджетами Controls, Playlist, Visualizer и Equalizer; размер окна и видимость виджетов сохраняются между запусками.
 - **Интеграция с рабочим столом** — трей StatusNotifierItem, сервис MPRIS D-Bus, горячие клавиши внутри окна, настраиваемые глобальные X11-хоткеи, режим «поверх всех окон» и автоматическая установка пользовательского `.desktop`-файла.
 - **Автоматизация** — IPC через Unix-сокет в формате NDJSON, опциональный HTTP API на `127.0.0.1`, совместимый с `yaamp`, и полноценный CLI (`rump`).
-- **Работа без дисплея** — `rump-core` и `rump-cli` не зависят от GUI; ALSA загружается динамически, а при недоступности используется Null-выход с реальным темпом воспроизведения.
+- **Работа без дисплея** — `rump-core` и `rump-cli` не зависят от GUI; аудиобэкенды (ALSA в Linux, WinMM в Windows, CoreAudio в macOS) при недоступности переключаются на Null-выход с реальным темпом воспроизведения.
 
 ### Архитектура
 
@@ -302,7 +313,7 @@ src/
 | Модуль | Назначение |
 | --- | --- |
 | `audio/decoder.rs` | Декодирование Symphonia (MP3, AAC/M4A, FLAC, OGG/Vorbis, WAV) |
-| `audio/output.rs`, `audio/alsa.rs` | Трейт `AudioOutput`; динамическая загрузка `libasound.so.2` через `dlopen` и Null-выход с реальным темпом времени |
+| `audio/output.rs`, `audio/alsa.rs`, `audio/winmm.rs`, `audio/coreaudio.rs` | Трейт `AudioOutput`; динамическая загрузка `libasound.so.2` через `dlopen` (Linux), WinMM `waveOut` (Windows), CoreAudio `AudioQueue` (macOS) и Null-выход с реальным темпом времени |
 | `audio/worker.rs` | Аудиопоток: декодирование → эквалайзер → анализ визуализации → PCM-вывод; seek/pause/stop |
 | `audio/equalizer.rs` | DSP 10-полосного эквалайзера на пиковых биквадрах RBJ для декодированного PCM |
 | `audio/viz.rs` | 2048-точечный FFT с окном Хэмминга (шаг 1024), 64 логарифмические полосы (40–16000 Гц), 128-точечная форма волны, пик |
@@ -317,7 +328,7 @@ src/
 
 ### Требования и сборка
 
-Требуются Linux и Rust (версия инструментария закреплена в `rust-toolchain.toml`). Для реального звука нужна библиотека `libasound.so.2` во время выполнения; заголовки ALSA для сборки не требуются.
+Требуется Rust (версия инструментария закреплена в `rust-toolchain.toml`). Поддерживаются сборки под Linux, Windows (цель MinGW) и macOS. В Linux для реального звука нужна библиотека `libasound.so.2` во время выполнения; заголовки ALSA для сборки не требуются. В Windows используется WinMM, в macOS подключается системный фреймворк `AudioToolbox`, поэтому дополнительных аудиозависимостей нет.
 
 ```sh
 cargo build --workspace
@@ -348,7 +359,7 @@ cargo build --release --workspace
 
 Переменные окружения: `RUMP_SOCKET`, `RUMP_AUDIO_DEVICE`, `RUMP_AUDIO_NULL=1` (принудительный Null-выход), `RUMP_YM_TOKEN` / `YANDEX_MUSIC_TOKEN` (токен Yandex), `RUMP_LOGIN_BROWSER` (браузер для входа).
 
-Выбор аудиовыхода: динамический ALSA с использованием `--audio-device` / `$RUMP_AUDIO_DEVICE`; если ALSA недоступен или задан `--null-audio` / `RUMP_AUDIO_NULL=1`, воспроизведение переключается на Null-выход с реальным темпом, поэтому очередь, позиция, события, эквалайзер и визуализация продолжают работать.
+Выбор аудиовыхода: динамический ALSA с использованием `--audio-device` / `$RUMP_AUDIO_DEVICE` в Linux, WinMM в Windows и CoreAudio в macOS; если нативный бэкенд недоступен или задан `--null-audio` / `RUMP_AUDIO_NULL=1`, воспроизведение переключается на Null-выход с реальным темпом, поэтому очередь, позиция, события, эквалайзер и визуализация продолжают работать.
 
 UI автоматически переподключается при перезапуске демона, завершает запущенный им `rumpd` при выходе и оставляет работать `rumpd`, запущенный отдельно. При старте `rump-ui` устанавливает или обновляет пользовательский `.desktop`-файл (`~/.local/share/applications/rump.desktop`).
 
@@ -392,7 +403,7 @@ UI автоматически переподключается при перез
 
 ### Авторизация в Yandex Music
 
-- **Вход через браузер (рекомендуется)** — нажмите **Login** в UI или выполните `rump auth login`. Rump запускает браузер на движке Chromium (`google-chrome`, `chromium`, `brave-browser`, `microsoft-edge`, `vivaldi` или `yandex-browser`; переопределяется через `RUMP_LOGIN_BROWSER`) с приватным профилем в `$XDG_CONFIG_HOME/rump/browser-login-profile` (`0700`). После входа редирект с `#access_token=...` перехватывается автоматически, токен атомарно сохраняется в приватный файл (`0600`), а провайдер перезагружается. Во время ожидания UI показывает **Waiting for browser sign-in...** и кнопку **Cancel**.
+- **Вход через браузер (рекомендуется)** — нажмите **Login** в UI или выполните `rump auth login`. Rump запускает браузер на движке Chromium (`google-chrome`, `chromium`, `brave-browser`, `microsoft-edge`, `vivaldi` или `yandex-browser`; в macOS — приложения из `/Applications`; переопределяется через `RUMP_LOGIN_BROWSER`) с приватным профилем в `$XDG_CONFIG_HOME/rump/browser-login-profile` (`0700`). После входа редирект с `#access_token=...` перехватывается автоматически, токен атомарно сохраняется в приватный файл (`0600`), а провайдер перезагружается. Во время ожидания UI показывает **Waiting for browser sign-in...** и кнопку **Cancel**.
 - **Ручной ввод / запасной вариант** — кнопка **Paste** в UI или команда `rump auth set` с редирект-ссылкой `music.yandex.ru`, содержащей `#access_token=...`, либо с самим токеном. Если аргумент не указан, `rump auth set` читает токен из stdin, чтобы он не попал в историю shell.
 
 Порядок получения токена:
@@ -472,6 +483,8 @@ rump auth status | rump auth clear
 - `$XDG_CACHE_HOME/rump/streams/` — кеш удалённых треков (атомарная запись `.part`, затем rename)
 - `$XDG_RUNTIME_DIR/rump/rumpd.sock` — IPC-сокет (`0600`, удаляется при штатном завершении)
 
+В Windows эти файлы находятся в `%APPDATA%\Rump` и `%LOCALAPPDATA%\Rump` (IPC через `rumpd.port` во временном каталоге); в macOS — в `~/Library/Application Support/Rump` и `~/Library/Caches/Rump` (IPC-сокет в `/tmp/rump-<uid>/rumpd.sock` или системном временном каталоге).
+
 ### Конвейер визуализации
 
 Аудиопоток пропускает декодированный PCM через эквалайзер и обновляет кольцевое окно анализа. Каждые 1024 сэмпла вычисляется 2048-точечный FFT с окном Хэмминга, магнитуды раскладываются по 64 логарифмическим полосам (40–16000 Гц), формируются 128-точечная форма волны и пик, после чего кадр публикуется через троттлинг-событие `viz`. `rump-ui` рисует визуализацию непосредственно по этим событиям; тот же снимок доступен через IPC (`viz`) и HTTP (`/api/viz`).
@@ -498,13 +511,15 @@ DISPLAY=:99 ./target/debug/rump-ui --no-spawn
 
 ### Упаковка и релизы
 
-Сборка всех релизных артефактов (Linux `.deb`, `.rpm`, `.tar.gz`, `.AppImage`; Windows переносимый `.zip` и установщик NSIS `-setup.exe`):
+Сборка всех релизных артефактов (Linux `.deb`, `.rpm`, `.tar.gz`, `.AppImage`; Windows переносимый `.zip` и установщик NSIS `-setup.exe`; macOS `.zip` и `.dmg` с `Rump.app`):
 
 ```sh
 ./packaging/build-all.sh
 ```
 
-Отдельные сборщики: `./packaging/linux/build-linux.sh` и `./packaging/windows/build-windows.sh` (`SKIP_BUILD=1` переиспользует уже собранные release-бинарники, `DIST_DIR` меняет каталог вывода). Артефакты складываются в `dist/`. Пуш тега `v*` запускает `.github/workflows/release.yml`, который собирает те же ассеты на Ubuntu и прикрепляет их к GitHub Release.
+В Linux `build-all.sh` собирает Linux- и Windows-пакеты; в macOS запускает сборщик для macOS.
+
+Отдельные сборщики: `./packaging/linux/build-linux.sh`, `./packaging/windows/build-windows.sh` и `./packaging/macos/build-macos.sh` (`SKIP_BUILD=1` переиспользует уже собранные release-бинарники, `DIST_DIR` меняет каталог вывода). Сборщик для macOS должен запускаться на macOS (использует `lipo`, `sips`, `iconutil`, `codesign`, `hdiutil`); по умолчанию он собирает под архитектуру хоста и создаёт `Rump-<version>-macos-<arch>.{zip,dmg}`, либо универсальную сборку при `MACOS_TARGETS="aarch64-apple-darwin x86_64-apple-darwin"`. Без заданного `CODESIGN_IDENTITY` бандл подписывается ad-hoc; внутрь `Rump.app/Contents/MacOS` кладутся `rump-ui`, `rumpd` и `rump`. Артефакты складываются в `dist/`. Пуш тега `v*` запускает `.github/workflows/release.yml`, который собирает те же ассеты на раннерах Ubuntu (Linux, Windows) и macOS и прикрепляет их к GitHub Release.
 
 ### Особенности Linux и ограничения
 
@@ -515,6 +530,13 @@ DISPLAY=:99 ./target/debug/rump-ui --no-spawn
 - Нет поддержки скинов Winamp `.wsz` и клонов интерфейса Winamp. Нет Milkdrop/плагинов визуализации, Discord Rich Presence, TouchBar и автообновления.
 - Удалённые потоки кешируются на диске по хешу URL; потокового чтения частями (range/partial) нет. Потоки Yandex Music разрешаются для настроенного аккаунта и кешируются локально.
 - Источник истины о воспроизведении находится в ядре; UI отражает снимки и события. Выбор элементов в очереди в UI является только взаимодействием.
+
+### Особенности macOS
+
+- Звук выводится через CoreAudio `AudioQueue` с использованием системного фреймворка `AudioToolbox`; значение `--audio-device` пока игнорируется и используется устройство вывода по умолчанию.
+- Трей, глобальные X11-хоткеи, MPRIS и интеграция с `.desktop` есть только в Linux; в macOS они отключены, а окно работает как обычное приложение с горячими клавишами внутри него.
+- Бандл подписывается ad-hoc, если не задан `CODESIGN_IDENTITY`, поэтому при первом запуске Gatekeeper может потребовать выбрать **Open** через контекстное меню (или снять атрибут карантина).
+- Конфигурация и кеш находятся в `~/Library/Application Support/Rump` и `~/Library/Caches/Rump`.
 
 ---
 

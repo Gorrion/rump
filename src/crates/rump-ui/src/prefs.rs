@@ -19,6 +19,10 @@ pub enum SelectedPlaylist {
         track_id: String,
         label: String,
     },
+    Chart {
+        chart_type: String,
+        title: String,
+    },
 }
 
 impl SelectedPlaylist {
@@ -28,6 +32,7 @@ impl SelectedPlaylist {
             Self::Liked => "Liked",
             Self::User { title, .. } => title,
             Self::Wave { label, .. } => label,
+            Self::Chart { title, .. } => title,
         }
     }
 }
@@ -292,6 +297,14 @@ mod tests {
             }
             .title(),
             "Wave by the Song - Artist"
+        );
+        assert_eq!(
+            SelectedPlaylist::Chart {
+                chart_type: "russia".into(),
+                title: "Chart: Russia".into(),
+            }
+            .title(),
+            "Chart: Russia"
         );
     }
 

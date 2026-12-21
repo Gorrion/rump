@@ -301,7 +301,7 @@ pub fn open_browser(url: &str) -> bool {
         return false;
     }
     use std::process::{Command, Stdio};
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     let spawned = Command::new("xdg-open")
         .arg(url)
         .stdin(Stdio::null())
@@ -317,6 +317,13 @@ pub fn open_browser(url: &str) -> bool {
                 .stderr(Stdio::null())
                 .spawn()
         });
+    #[cfg(target_os = "macos")]
+    let spawned = Command::new("open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
     #[cfg(windows)]
     let spawned = Command::new("cmd")
         .args(["/C", "start", "", url])

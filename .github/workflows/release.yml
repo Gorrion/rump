@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  build-release:
+  build-linux-windows:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -33,6 +33,49 @@ jobs:
 
       - name: Build Windows installer
         run: ./packaging/windows/build-windows.sh
+
+      - name: Upload Linux and Windows assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-windows
+          path: dist/*
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Add macOS Rust targets
+        working-directory: src
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build macOS packages
+        env:
+          MACOS_TARGETS: aarch64-apple-darwin x86_64-apple-darwin
+        run: ./packaging/macos/build-macos.sh
+
+      - name: Upload macOS assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*
+
+  release:
+    needs: [build-linux-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Linux and Windows assets
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-linux-windows
+          path: dist
+
+      - name: Download macOS assets
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-macos
+          path: dist
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2

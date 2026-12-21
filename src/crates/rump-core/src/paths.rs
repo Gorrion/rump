@@ -18,7 +18,7 @@ pub struct Paths {
 
 impl Paths {
     pub fn resolve() -> Self {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "macos")))]
         let (config_dir, cache_dir, runtime_dir) = {
             let config_dir = xdg_dir("XDG_CONFIG_HOME", ".config").join("rump");
             let cache_dir = xdg_dir("XDG_CACHE_HOME", ".cache").join("rump");
@@ -26,6 +26,14 @@ impl Paths {
                 Some(dir) => PathBuf::from(dir).join("rump"),
                 None => std::env::temp_dir().join(format!("rump-{}", current_uid())),
             };
+            (config_dir, cache_dir, runtime_dir)
+        };
+        #[cfg(target_os = "macos")]
+        let (config_dir, cache_dir, runtime_dir) = {
+            let home = env_dir("HOME").unwrap_or_else(|| PathBuf::from("."));
+            let config_dir = home.join("Library/Application Support").join("Rump");
+            let cache_dir = home.join("Library/Caches").join("Rump");
+            let runtime_dir = std::env::temp_dir().join(format!("rump-{}", current_uid()));
             (config_dir, cache_dir, runtime_dir)
         };
         #[cfg(windows)]
@@ -100,7 +108,7 @@ impl Paths {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
     match std::env::var_os(var).filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
@@ -113,7 +121,7 @@ fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn env_dir(var: &str) -> Option<PathBuf> {
     std::env::var_os(var)
         .filter(|value| !value.is_empty())

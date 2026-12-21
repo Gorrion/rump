@@ -38,6 +38,17 @@ const WINDOWS_BROWSER_EXES: [&str; 6] = [
     "yandex.exe",
 ];
 
+#[cfg(target_os = "macos")]
+const MACOS_BROWSER_BUNDLES: [&str; 7] = [
+    "Google Chrome.app/Contents/MacOS/Google Chrome",
+    "Chromium.app/Contents/MacOS/Chromium",
+    "Brave Browser.app/Contents/MacOS/Brave Browser",
+    "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "Vivaldi.app/Contents/MacOS/Vivaldi",
+    "Yandex.app/Contents/MacOS/Yandex",
+    "Yandex Browser.app/Contents/MacOS/Yandex",
+];
+
 const DEVTOOLS_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CDP_REQUEST_TIMEOUT: Duration = Duration::from_millis(800);
@@ -243,12 +254,13 @@ pub async fn start(profile_dir: &Path, http: &reqwest::Client) -> Result<Browser
         .arg("--host-resolver-rules=MAP music.yandex.ru 0.0.0.0")
         .arg("--new-window")
         .arg(YANDEX_OAUTH_AUTHORIZE_URL)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(match log_file {
-            Some(file) => Stdio::from(file),
-            None => Stdio::null(),
-        });
+        .stdin(Stdio::null());
+    #[cfg(target_os = "macos")]
+    command.arg("--use-mock-keychain");
+    command.stdout(Stdio::null()).stderr(match log_file {
+        Some(file) => Stdio::from(file),
+        None => Stdio::null(),
+    });
     let child = command.spawn().map_err(|err| {
         RumpError::Auth(format!(
             "failed to launch browser {}: {err}",
@@ -303,11 +315,22 @@ pub fn find_browser() -> Option<PathBuf> {
         let path = PathBuf::from(custom);
         return is_executable(&path).then_some(path);
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         BROWSER_CANDIDATES
             .iter()
             .find_map(|name| find_in_path(OsStr::new(name)))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_browser_candidates()
+            .into_iter()
+            .chain(
+                BROWSER_CANDIDATES
+                    .iter()
+                    .filter_map(|name| find_in_path(OsStr::new(name))),
+            )
+            .find(|path| is_executable(path))
     }
     #[cfg(windows)]
     {
@@ -320,6 +343,22 @@ pub fn find_browser() -> Option<PathBuf> {
             )
             .find(|path| is_executable(path))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_browser_candidates() -> Vec<PathBuf> {
+    let mut roots = vec![PathBuf::from("/Applications")];
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        roots.push(PathBuf::from(home).join("Applications"));
+    }
+    roots
+        .into_iter()
+        .flat_map(|root| {
+            MACOS_BROWSER_BUNDLES
+                .iter()
+                .map(move |bundle| root.join(bundle))
+        })
+        .collect()
 }
 
 #[cfg(windows)]

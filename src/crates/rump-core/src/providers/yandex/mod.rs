@@ -349,6 +349,22 @@ impl YandexProvider {
         self.fetch_tracks_with(&client, &ids).await
     }
 
+    pub async fn fetch_chart_tracks(&self, chart_type: &str) -> Result<Vec<Track>> {
+        let chart_type = chart_type.trim();
+        if chart_type.is_empty() {
+            return Err(RumpError::Invalid("chart type is required".into()));
+        }
+        let client = self.require_client().await?;
+        let path = format!("/landing3/chart/{}", encode_path_segment(chart_type));
+        let value = client.get(&path).await?;
+        let tracks = parse_chart_tracks(&value);
+        if !tracks.is_empty() {
+            return Ok(tracks);
+        }
+        let ids = parse_chart_track_ids(&value);
+        self.fetch_tracks_with(&client, &ids).await
+    }
+
     pub async fn fetch_user_playlists(&self) -> Result<Vec<PlaylistSummary>> {
         let client = self.require_client().await?;
         let uid = client.uid().await?.to_string();
@@ -886,6 +902,36 @@ fn playlist_insert_diff(track_id: &str, album_id: &str, at: usize) -> String {
     .to_string()
 }
 
+fn parse_chart_tracks(value: &Value) -> Vec<Track> {
+    value
+        .pointer("/chart/tracks")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("track").and_then(parse_track))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_chart_track_ids(value: &Value) -> Vec<String> {
+    value
+        .pointer("/chart/tracks")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.pointer("/track/id")
+                        .and_then(value_to_string)
+                        .or_else(|| item.get("id").and_then(value_to_string))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn parse_sequence_tracks(value: &Value) -> Vec<Track> {
     value
         .get("sequence")
@@ -1267,6 +1313,32 @@ mod tests {
             Some("https://avatars.yandex.net/cover/200x200")
         );
         assert_eq!(yandex_track_id(&track), Some("12345"));
+    }
+
+    #[test]
+    fn parses_chart_tracks_and_ids() {
+        let value = json!({
+            "chart": {
+                "tracks": [
+                    {
+                        "id": 1,
+                        "track": {
+                            "id": "111",
+                            "title": "First",
+                            "artists": [{"name": "Artist"}],
+                            "durationMs": 1000
+                        }
+                    },
+                    {"id": 2, "track": null}
+                ]
+            }
+        });
+        let tracks = parse_chart_tracks(&value);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "ym:111");
+        assert_eq!(tracks[0].title, "First");
+        assert_eq!(yandex_track_id(&tracks[0]), Some("111"));
+        assert_eq!(parse_chart_track_ids(&value), vec!["111", "2"]);
     }
 
     #[test]

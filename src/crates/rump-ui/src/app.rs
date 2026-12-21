@@ -795,6 +795,11 @@ impl RumpApp {
                 .as_ref()
                 .map(|playlist| playlist.title().to_string())
                 .unwrap_or_else(|| "Wave".to_string()),
+            Some("chart") => self
+                .selected_playlist
+                .as_ref()
+                .map(|playlist| playlist.title().to_string())
+                .unwrap_or_else(|| "Chart".to_string()),
             _ => self
                 .selected_playlist
                 .as_ref()
@@ -844,6 +849,11 @@ impl RumpApp {
                 &self.command_tx,
                 "wave",
                 json!({ "track_id": track_id, "autoplay": autoplay }),
+            ),
+            SelectedPlaylist::Chart { chart_type, .. } => send_cmd(
+                &self.command_tx,
+                "chart",
+                json!({ "chart_type": chart_type, "autoplay": autoplay }),
             ),
         }
     }
@@ -2013,13 +2023,47 @@ impl RumpApp {
                             }
                         }
 
+                        let chart_items = [("russia", "Chart: Russia"), ("world", "Chart: World")];
+                        let matching_charts: Vec<(&str, &str)> = chart_items
+                            .into_iter()
+                            .filter(|(_, label)| playlist_matches(label, &query))
+                            .collect();
+                        let charts_shown = !matching_charts.is_empty();
+                        if charts_shown {
+                            if primary_shown {
+                                ui.separator();
+                            }
+                            ui.label(egui::RichText::new("Charts").weak().size(9.5));
+                            for (chart_type, label) in matching_charts {
+                                let selected_chart = matches!(
+                                    selected,
+                                    Some(SelectedPlaylist::Chart { chart_type: kind, .. })
+                                        if kind == chart_type
+                                ) || (source == Some("chart")
+                                    && title.as_str() == label);
+                                if ui
+                                    .selectable_label(
+                                        selected_chart,
+                                        egui::RichText::new(label).size(10.5),
+                                    )
+                                    .clicked()
+                                {
+                                    pick = Some(SelectedPlaylist::Chart {
+                                        chart_type: chart_type.to_string(),
+                                        title: label.to_string(),
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        }
+
                         let matching_waves: Vec<&RecentWave> = recent_waves
                             .iter()
                             .filter(|wave| playlist_matches(&wave.label, &query))
                             .collect();
                         let waves_shown = !matching_waves.is_empty();
                         if waves_shown {
-                            if primary_shown {
+                            if primary_shown || charts_shown {
                                 ui.separator();
                             }
                             ui.label(egui::RichText::new("Recent waves").weak().size(9.5));
@@ -2051,7 +2095,7 @@ impl RumpApp {
                             .filter(|playlist| playlist_matches(&playlist.title, &query))
                             .collect();
                         if !matching.is_empty() {
-                            if primary_shown || waves_shown {
+                            if primary_shown || charts_shown || waves_shown {
                                 ui.separator();
                             }
                             for playlist in matching {
@@ -2078,7 +2122,7 @@ impl RumpApp {
                                 }
                             }
                         } else if loading && playlists.is_empty() {
-                            if primary_shown || waves_shown {
+                            if primary_shown || charts_shown || waves_shown {
                                 ui.separator();
                             }
                             ui.label(
@@ -2087,11 +2131,11 @@ impl RumpApp {
                                     .size(10.0),
                             );
                         } else if playlists.is_empty() && query.is_empty() && !waves_shown {
-                            if primary_shown {
+                            if primary_shown || charts_shown {
                                 ui.separator();
                             }
                             ui.label(egui::RichText::new("No user playlists").weak().size(10.0));
-                        } else if !primary_shown && !waves_shown {
+                        } else if !primary_shown && !charts_shown && !waves_shown {
                             ui.label(
                                 egui::RichText::new("No matching playlists")
                                     .weak()
