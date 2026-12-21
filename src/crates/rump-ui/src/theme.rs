@@ -21,6 +21,8 @@ pub const LCD_INSET: Color32 = Color32::from_rgb(2, 10, 6);
 pub const ROW_SELECTED_TEXT: Color32 = Color32::from_rgb(248, 255, 250);
 /// Background for multi-selected rows, distinct from the green currently playing row.
 pub const ROW_SELECTION_FILL: Color32 = Color32::from_rgb(42, 92, 148);
+/// Background for the currently playing row.
+pub const ROW_CURRENT_FILL: Color32 = ACCENT;
 
 pub const BUTTON_FILL: Color32 = Color32::from_rgb(56, 62, 80);
 pub const BUTTON_HOVER: Color32 = Color32::from_rgb(74, 82, 106);

@@ -187,6 +187,17 @@ impl SongSelectionState {
         self.scope.as_ref() == Some(scope) && self.selected.contains(&pos)
     }
 
+    fn select_positions(
+        &mut self,
+        scope: &SelectionScope,
+        anchor: usize,
+        positions: impl IntoIterator<Item = usize>,
+    ) {
+        self.scope = Some(scope.clone());
+        self.anchor = Some(anchor);
+        self.selected = positions.into_iter().collect();
+    }
+
     fn primary_click(&mut self, scope: &SelectionScope, pos: usize, shift: bool, ctrl: bool) {
         if ctrl {
             if self.scope.as_ref() != Some(scope) {
@@ -2786,12 +2797,21 @@ impl RumpApp {
                             row_button = row_button.fill(ROW_SELECTION_FILL);
                         }
                         let row = ui.add(row_button);
+                        if is_current && is_selected {
+                            paint_current_selected_fill(ui, &row);
+                        }
                         if is_current {
                             paint_bold_button_text(ui, &row, &text, ROW_SELECTED_TEXT);
                         }
-                        if song_row_interaction(ui, &row, selection, &scope, pos, |p| {
-                            entries.get(p).map(|(_, track)| (*track).clone())
-                        }) {
+                        if song_row_interaction(
+                            ui,
+                            &row,
+                            selection,
+                            &scope,
+                            pos,
+                            |p| entries.get(p).map(|(_, track)| (*track).clone()),
+                            ModifierSelect::Standard,
+                        ) {
                             send_cmd(&tx, "queue_play", json!({ "index": index }));
                         }
                         if ui
@@ -2984,6 +3004,7 @@ impl RumpApp {
                                 &scope,
                                 index,
                                 |p| response.tracks.get(p).cloned(),
+                                ModifierSelect::SameAlbum(&response.tracks),
                             ) {
                                 actions.push(SearchAction::PlayTracks {
                                     tracks: response.tracks.clone(),
@@ -3035,6 +3056,7 @@ impl RumpApp {
                         &scope,
                         index,
                         |p| response.local.get(p).cloned(),
+                        ModifierSelect::SameAlbum(&response.local),
                     ) {
                         actions.push(SearchAction::PlayTracks {
                             tracks: response.local.clone(),
@@ -3174,6 +3196,7 @@ impl RumpApp {
                             &scope,
                             index,
                             |p| tracks.get(p).cloned(),
+                            ModifierSelect::AllRows(tracks.len()),
                         ) {
                             actions.push(SearchAction::PlayTracks {
                                 tracks: tracks.clone(),
@@ -3241,12 +3264,21 @@ impl RumpApp {
                             row_button = row_button.fill(ROW_SELECTION_FILL);
                         }
                         let row = ui.add(row_button);
+                        if is_current && is_selected {
+                            paint_current_selected_fill(ui, &row);
+                        }
                         if is_current {
                             paint_bold_button_text(ui, &row, &label, ROW_SELECTED_TEXT);
                         }
-                        if song_row_interaction(ui, &row, selection, &scope, pos, |p| {
-                            entries.get(p).map(|entry| entry.track.clone())
-                        }) {
+                        if song_row_interaction(
+                            ui,
+                            &row,
+                            selection,
+                            &scope,
+                            pos,
+                            |p| entries.get(p).map(|entry| entry.track.clone()),
+                            ModifierSelect::Standard,
+                        ) {
                             let tracks: Vec<Track> =
                                 entries.iter().map(|entry| entry.track.clone()).collect();
                             send_cmd(
@@ -4226,6 +4258,44 @@ fn request_song_context_menu(ui: &egui::Ui, response: &egui::Response, tracks: V
     });
 }
 
+/// How Shift/Ctrl+click selects rows in a list.
+#[derive(Debug, Clone, Copy)]
+enum ModifierSelect<'a> {
+    /// Shift selects a contiguous range, Ctrl toggles a single row.
+    Standard,
+    /// Shift/Ctrl selects every row sharing the clicked row's album.
+    SameAlbum(&'a [Track]),
+    /// Shift/Ctrl selects every row in the scope.
+    AllRows(usize),
+}
+
+fn same_album(a: &Track, b: &Track) -> bool {
+    match (a.album_id.as_deref(), b.album_id.as_deref()) {
+        (Some(a_id), Some(b_id)) => a_id == b_id,
+        _ => match (a.album.as_deref(), b.album.as_deref()) {
+            (Some(a_album), Some(b_album)) => a_album == b_album,
+            _ => false,
+        },
+    }
+}
+
+fn album_positions(tracks: &[Track], pos: usize) -> Option<Vec<usize>> {
+    let clicked = tracks.get(pos)?;
+    let has_album = clicked.album_id.as_deref().is_some_and(|id| !id.is_empty())
+        || clicked.album.as_deref().is_some_and(|name| !name.is_empty());
+    if !has_album {
+        return None;
+    }
+    Some(
+        tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| same_album(clicked, track))
+            .map(|(index, _)| index)
+            .collect(),
+    )
+}
+
 /// Handles Ctrl+click selection toggling, Shift+click range selection and
 /// right-click menu requests for one song row. Returns true when a plain click
 /// should activate (play) the row.
@@ -4236,6 +4306,7 @@ fn song_row_interaction(
     scope: &SelectionScope,
     pos: usize,
     track_at: impl Fn(usize) -> Option<Track>,
+    modifier: ModifierSelect<'_>,
 ) -> bool {
     let mut activate = false;
     if song_row_clicked(ui.ctx(), row) {
@@ -4245,7 +4316,23 @@ fn song_row_interaction(
                 input.modifiers.ctrl || input.modifiers.command,
             )
         });
-        selection.primary_click(scope, pos, shift, ctrl);
+        if shift || ctrl {
+            match modifier {
+                ModifierSelect::Standard => selection.primary_click(scope, pos, shift, ctrl),
+                ModifierSelect::AllRows(count) => {
+                    selection.select_positions(scope, pos, 0..count);
+                }
+                ModifierSelect::SameAlbum(tracks) => {
+                    if let Some(positions) = album_positions(tracks, pos) {
+                        selection.select_positions(scope, pos, positions);
+                    } else {
+                        selection.primary_click(scope, pos, shift, ctrl);
+                    }
+                }
+            }
+        } else {
+            selection.primary_click(scope, pos, false, false);
+        }
         activate = !shift && !ctrl;
     }
     if row.secondary_clicked() {
@@ -4458,6 +4545,9 @@ fn tree_label_button(
         button = button.fill(ROW_SELECTION_FILL);
     }
     let row = ui.add(button);
+    if current && selected {
+        paint_current_selected_fill(ui, &row);
+    }
     if current {
         paint_bold_button_text(ui, &row, &label, ROW_SELECTED_TEXT);
     }
@@ -4479,6 +4569,34 @@ fn tree_song_row(
         tree_label_button(ui, label, current, selected)
     })
     .inner
+}
+
+/// Paints a row that is both currently playing and selected: the top half takes
+/// the selection color and the bottom half keeps the playing color.
+fn paint_current_selected_fill(ui: &egui::Ui, row: &egui::Response) {
+    let rect = row.rect;
+    let mid_y = rect.center().y;
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(
+        egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, mid_y)),
+        egui::CornerRadius {
+            nw: 2,
+            ne: 2,
+            sw: 0,
+            se: 0,
+        },
+        ROW_SELECTION_FILL,
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(rect.min.x, mid_y), rect.max),
+        egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 2,
+            se: 2,
+        },
+        ROW_CURRENT_FILL,
+    );
 }
 
 /// egui's bundled fonts have no bold face, so bold is synthesized by
@@ -4721,5 +4839,75 @@ mod tests {
         selection.primary_click(&search, 1, false, true);
         assert!(!selection.is_selected(&scope, 5));
         assert!(selection.is_selected(&search, 1));
+    }
+
+    #[test]
+    fn album_positions_groups_tracks_by_album_id() {
+        let tracks = vec![
+            Track::yandex(
+                "1",
+                "A1",
+                Vec::new(),
+                Some("Album A".into()),
+                Some("10".into()),
+                1000,
+                None,
+            ),
+            Track::yandex(
+                "2",
+                "B1",
+                Vec::new(),
+                Some("Album B".into()),
+                Some("20".into()),
+                1000,
+                None,
+            ),
+            Track::yandex(
+                "3",
+                "A2",
+                Vec::new(),
+                Some("Album A".into()),
+                Some("10".into()),
+                1000,
+                None,
+            ),
+        ];
+        assert_eq!(album_positions(&tracks, 0), Some(vec![0, 2]));
+        assert_eq!(album_positions(&tracks, 1), Some(vec![1]));
+    }
+
+    #[test]
+    fn album_positions_falls_back_to_album_name() {
+        let tracks = vec![
+            Track::yandex("1", "A1", Vec::new(), Some("Album A".into()), None, 1000, None),
+            Track::yandex("2", "B1", Vec::new(), Some("Album B".into()), None, 1000, None),
+            Track::yandex("3", "A2", Vec::new(), Some("Album A".into()), None, 1000, None),
+        ];
+        assert_eq!(album_positions(&tracks, 0), Some(vec![0, 2]));
+    }
+
+    #[test]
+    fn album_positions_returns_none_without_album_metadata() {
+        let tracks = vec![
+            Track::local(PathBuf::from("/music/one.mp3"), "One", 1000),
+            Track::local(PathBuf::from("/music/two.mp3"), "Two", 1000),
+        ];
+        assert_eq!(album_positions(&tracks, 0), None);
+        assert_eq!(album_positions(&tracks, 5), None);
+    }
+
+    #[test]
+    fn select_positions_replaces_selection_in_scope() {
+        let mut selection = SongSelectionState::default();
+        let queue = SelectionScope::Queue;
+        let search = SelectionScope::SearchSongs;
+        selection.primary_click(&queue, 1, false, false);
+        selection.select_positions(&search, 2, [0, 2, 3]);
+        assert!(!selection.is_selected(&queue, 1));
+        assert!(selection.is_selected(&search, 0));
+        assert!(!selection.is_selected(&search, 1));
+        assert!(selection.is_selected(&search, 2));
+        assert!(selection.is_selected(&search, 3));
+        assert_eq!(selection.anchor, Some(2));
     }
 }
