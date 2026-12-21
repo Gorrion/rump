@@ -91,7 +91,6 @@ async fn run() -> anyhow::Result<()> {
         }
     };
 
-    rump_core::ipc::cleanup_socket(&socket_path);
     #[cfg(target_os = "linux")]
     if let Some(handle) = mpris {
         handle.shutdown().await;

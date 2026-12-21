@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::equalizer::equalizer_ui;
 use crate::hotkeys::{self, HotkeyAction, IN_APP_HOTKEYS};
 use crate::icons::{Icon, IconButton, paint_icon};
-use crate::prefs::{RecentWave, SelectedPlaylist, UiState};
+use crate::prefs::{Language, RecentWave, SelectedPlaylist, UiState};
 use crate::state::{
     Notice, Reply, SharedModel, SpawnedDaemon, UiCommand, Versions, lock_model, open_in_browser,
 };
@@ -37,12 +37,36 @@ const PLAYLIST_GAP: f32 = 6.0;
 const WINDOW_SIZE_DEBOUNCE: Duration = Duration::from_millis(400);
 const EQ_SEND_INTERVAL: Duration = Duration::from_millis(80);
 const QUEUE_ROW_HEIGHT: f32 = 21.0;
+const SETTINGS_SIDEBAR_WIDTH: f32 = 136.0;
+const SETTINGS_LANGUAGE_MATCH: &str = "Language Interface interface language locale translation";
+const SETTINGS_IN_APP_HEADER: &str = "In-app (window focused)";
+const SETTINGS_GLOBAL_HEADER: &str = "Global (X11)";
+const SETTINGS_GLOBAL_NOTE_ENABLED: &str = "Configured in settings.json (hotkeys)";
+const SETTINGS_GLOBAL_NOTE_DISABLED: &str = "Disabled in settings.json";
+const SETTINGS_NO_BINDINGS: &str = "No bindings configured";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Queue,
     Search,
     History,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Interface,
+    Hotkeys,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 2] = [Self::Interface, Self::Hotkeys];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Interface => "Interface",
+            Self::Hotkeys => "Hotkeys",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +123,7 @@ enum AddToPlaylistPending {
 }
 
 struct AddToPlaylistDialog {
-    track: Track,
+    tracks: Vec<Track>,
     filter: String,
     new_title: String,
     pending: Option<(AddToPlaylistPending, Receiver<Reply>)>,
@@ -107,9 +131,9 @@ struct AddToPlaylistDialog {
 }
 
 impl AddToPlaylistDialog {
-    fn new(track: Track) -> Self {
+    fn new(tracks: Vec<Track>) -> Self {
         Self {
-            track,
+            tracks,
             filter: String::new(),
             new_title: String::new(),
             pending: None,
@@ -131,9 +155,80 @@ enum SongContextMenuAction {
 
 #[derive(Debug, Clone)]
 struct SongContextMenuState {
-    track: Track,
+    tracks: Vec<Track>,
     pos: egui::Pos2,
     item_rects: Vec<egui::Rect>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SelectionScope {
+    Queue,
+    SearchSongs,
+    SearchLocal,
+    AlbumTracks(String),
+    History,
+}
+
+#[derive(Debug, Default)]
+struct SongSelectionState {
+    scope: Option<SelectionScope>,
+    anchor: Option<usize>,
+    selected: HashSet<usize>,
+}
+
+impl SongSelectionState {
+    fn clear(&mut self) {
+        self.scope = None;
+        self.anchor = None;
+        self.selected.clear();
+    }
+
+    fn is_selected(&self, scope: &SelectionScope, pos: usize) -> bool {
+        self.scope.as_ref() == Some(scope) && self.selected.contains(&pos)
+    }
+
+    fn primary_click(&mut self, scope: &SelectionScope, pos: usize, shift: bool, ctrl: bool) {
+        if ctrl {
+            if self.scope.as_ref() != Some(scope) {
+                self.scope = Some(scope.clone());
+                self.selected.clear();
+                self.selected.insert(pos);
+            } else if !self.selected.remove(&pos) {
+                self.selected.insert(pos);
+            }
+            self.anchor = Some(pos);
+        } else if shift && self.scope.as_ref() == Some(scope) {
+            let anchor = self.anchor.unwrap_or(pos);
+            let (low, high) = if anchor <= pos {
+                (anchor, pos)
+            } else {
+                (pos, anchor)
+            };
+            self.selected = (low..=high).collect();
+            self.anchor = Some(anchor);
+        } else {
+            self.scope = Some(scope.clone());
+            self.anchor = Some(pos);
+            self.selected.clear();
+            if shift {
+                self.selected.insert(pos);
+            }
+        }
+    }
+
+    fn right_click(&mut self, scope: &SelectionScope, pos: usize) -> Vec<usize> {
+        if self.is_selected(scope, pos) {
+            let mut positions: Vec<usize> = self.selected.iter().copied().collect();
+            positions.sort_unstable();
+            positions
+        } else {
+            self.scope = Some(scope.clone());
+            self.anchor = Some(pos);
+            self.selected.clear();
+            self.selected.insert(pos);
+            vec![pos]
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +301,7 @@ pub struct RumpApp {
     selected_playlist: Option<SelectedPlaylist>,
     playlist_filter: String,
     add_to_playlist: Option<AddToPlaylistDialog>,
+    selection: SongSelectionState,
     ui_state: UiState,
     ui_state_path: PathBuf,
     restore_pending: bool,
@@ -222,10 +318,15 @@ pub struct RumpApp {
     show_viz: bool,
     show_eq: bool,
     show_lyrics: bool,
+    show_lyrics_window: bool,
+    show_settings: bool,
+    settings_tab: SettingsTab,
+    settings_filter: String,
     lyrics_parsed: ParsedLyrics,
     lyrics_track_id: Option<String>,
     lyrics_pending: Option<(String, Receiver<Reply>)>,
     lyrics_anim: LyricsAnimation,
+    lyrics_window_active: Option<usize>,
     state_updated_at: Instant,
 
     eq_draft: EqualizerSettings,
@@ -301,6 +402,7 @@ impl RumpApp {
             selected_playlist,
             playlist_filter: String::new(),
             add_to_playlist: None,
+            selection: SongSelectionState::default(),
             ui_state,
             ui_state_path,
             restore_pending,
@@ -315,10 +417,15 @@ impl RumpApp {
             show_viz,
             show_eq,
             show_lyrics,
+            show_lyrics_window: false,
+            show_settings: false,
+            settings_tab: SettingsTab::Interface,
+            settings_filter: String::new(),
             lyrics_parsed: ParsedLyrics::default(),
             lyrics_track_id: None,
             lyrics_pending: None,
             lyrics_anim: LyricsAnimation::default(),
+            lyrics_window_active: None,
             state_updated_at: Instant::now(),
             eq_draft: eq_draft.clone(),
             eq_synced_snapshot: eq_draft,
@@ -351,10 +458,16 @@ impl RumpApp {
         if versions.queue != self.synced.queue {
             self.queue = model.queue.clone();
             self.synced.queue = versions.queue;
+            if matches!(self.selection.scope, Some(SelectionScope::Queue)) {
+                self.selection.clear();
+            }
         }
         if versions.history != self.synced.history {
             self.history = model.history.clone();
             self.synced.history = versions.history;
+            if matches!(self.selection.scope, Some(SelectionScope::History)) {
+                self.selection.clear();
+            }
         }
         if versions.viz != self.synced.viz {
             self.viz = model.viz.clone();
@@ -456,6 +569,7 @@ impl RumpApp {
         self.lyrics_track_id = Some(track_id);
         self.lyrics_parsed = parse_lyrics(text.as_deref().unwrap_or(""));
         self.lyrics_anim = LyricsAnimation::default();
+        self.lyrics_window_active = None;
     }
 
     fn ensure_lyrics(&mut self) {
@@ -464,9 +578,10 @@ impl RumpApp {
             self.lyrics_track_id = None;
             self.lyrics_pending = None;
             self.lyrics_anim = LyricsAnimation::default();
+            self.lyrics_window_active = None;
             return;
         };
-        if !self.show_lyrics {
+        if !self.show_lyrics && !self.show_lyrics_window {
             return;
         }
         if self.lyrics_track_id.as_deref() == Some(track_id.as_str())
@@ -482,6 +597,7 @@ impl RumpApp {
         self.lyrics_parsed = ParsedLyrics::default();
         self.lyrics_track_id = None;
         self.lyrics_anim = LyricsAnimation::default();
+        self.lyrics_window_active = None;
         let _ = self.command_tx.send(UiCommand {
             action: "lyrics".to_string(),
             params: json!({}),
@@ -543,11 +659,16 @@ impl RumpApp {
         }
     }
 
-    fn open_add_to_playlist(&mut self, track: &Track) {
-        if track_yandex_id(track).is_none() {
+    fn open_add_to_playlist(&mut self, tracks: &[Track]) {
+        let tracks: Vec<Track> = tracks
+            .iter()
+            .filter(|track| track_yandex_id(track).is_some())
+            .cloned()
+            .collect();
+        if tracks.is_empty() {
             return;
         }
-        self.add_to_playlist = Some(AddToPlaylistDialog::new(track.clone()));
+        self.add_to_playlist = Some(AddToPlaylistDialog::new(tracks));
         self.fetch_playlists();
     }
 
@@ -583,7 +704,7 @@ impl RumpApp {
             Ok(Err(err)) => Err(format!(
                 "{}: {err}",
                 match pending {
-                    AddToPlaylistPending::Add => "Failed to add track",
+                    AddToPlaylistPending::Add => "Failed to add to playlist",
                     AddToPlaylistPending::Create => "Failed to create playlist",
                 }
             )),
@@ -628,11 +749,12 @@ impl RumpApp {
             .show(ctx, |ui| {
                 ui.set_min_width(260.0);
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                ui.label(
-                    egui::RichText::new(truncate(&track_display(&dialog.track), 48))
-                        .size(11.0)
-                        .strong(),
-                );
+                let heading = if dialog.tracks.len() == 1 {
+                    truncate(&track_display(&dialog.tracks[0]), 48)
+                } else {
+                    format!("{} songs", dialog.tracks.len())
+                };
+                ui.label(egui::RichText::new(heading).size(11.0).strong());
                 ui.label(egui::RichText::new("Choose a playlist:").weak().size(10.0));
                 let busy = dialog.pending.is_some();
                 if !playlists.is_empty() {
@@ -756,7 +878,7 @@ impl RumpApp {
                     params: json!({
                         "uid": playlist.uid,
                         "kind": playlist.kind,
-                        "track": dialog.track.clone(),
+                        "tracks": dialog.tracks.clone(),
                     }),
                     reply: Some(reply_tx),
                 });
@@ -769,7 +891,7 @@ impl RumpApp {
                     action: "playlist_create".to_string(),
                     params: json!({
                         "title": title,
-                        "track": dialog.track.clone(),
+                        "tracks": dialog.tracks.clone(),
                     }),
                     reply: Some(reply_tx),
                 });
@@ -1091,6 +1213,7 @@ impl RumpApp {
         self.artist_albums.clear();
         self.album_tracks.clear();
         self.search_loads.clear();
+        self.selection.clear();
     }
 
     fn poll_search_loads(&mut self) {
@@ -1288,9 +1411,19 @@ impl RumpApp {
                 };
                 ui.label(egui::RichText::new(text).color(color).size(9.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.menu_button(egui::RichText::new("Keys").size(10.0), |ui| {
-                        self.hotkeys_help_ui(ui)
-                    });
+                    if ui
+                        .add(
+                            IconButton::new(Icon::Settings, egui::vec2(18.0, 18.0))
+                                .active(self.show_settings)
+                                .tooltip("Settings"),
+                        )
+                        .clicked()
+                    {
+                        self.show_settings = !self.show_settings;
+                        if self.show_settings {
+                            self.settings_filter.clear();
+                        }
+                    }
                     let visibility_before = (
                         self.show_controls,
                         self.show_playlist,
@@ -1317,11 +1450,12 @@ impl RumpApp {
                         if self.show_lyrics {
                             self.show_viz = true;
                             self.ensure_lyrics();
-                        } else {
+                        } else if !self.show_lyrics_window {
                             self.lyrics_parsed = ParsedLyrics::default();
                             self.lyrics_track_id = None;
                             self.lyrics_pending = None;
                             self.lyrics_anim = LyricsAnimation::default();
+                            self.lyrics_window_active = None;
                         }
                     }
                     toggle(ui, &mut self.show_viz, "Viz", "Show/hide visualizer");
@@ -1353,35 +1487,414 @@ impl RumpApp {
         });
     }
 
-    fn hotkeys_help_ui(&mut self, ui: &mut egui::Ui) {
-        ui.set_min_width(250.0);
-        ui.label(egui::RichText::new("In-app (window focused)").strong());
-        for (keys, description) in IN_APP_HOTKEYS {
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+        let viewport_id = egui::ViewportId::from_hash_of("rump_settings_viewport");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Rump Settings")
+            .with_app_id("rump-settings")
+            .with_icon(Arc::new(crate::brand::window_icon()))
+            .with_inner_size([620.0, 560.0])
+            .with_min_inner_size([420.0, 300.0]);
+        let close_requested = ctx.show_viewport_immediate(viewport_id, builder, |ui, class| {
+            let close_requested = ui.input(|input| input.viewport().close_requested());
+            match class {
+                egui::ViewportClass::EmbeddedWindow => {
+                    egui::Frame::new()
+                        .inner_margin(10.0)
+                        .show(ui, |ui| self.settings_ui(ui));
+                }
+                _ => {
+                    egui::CentralPanel::default().show(ui, |ui| self.settings_ui(ui));
+                }
+            }
+            close_requested
+        });
+        if close_requested {
+            self.show_settings = false;
+        }
+    }
+
+    fn lyrics_window(&mut self, ctx: &egui::Context) {
+        if !self.show_lyrics_window {
+            return;
+        }
+        let viewport_id = egui::ViewportId::from_hash_of("rump_lyrics_viewport");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Rump Lyrics")
+            .with_app_id("rump-lyrics")
+            .with_icon(Arc::new(crate::brand::window_icon()))
+            .with_inner_size([420.0, 560.0])
+            .with_min_inner_size([260.0, 220.0]);
+        let close_requested = ctx.show_viewport_immediate(viewport_id, builder, |ui, class| {
+            let close_requested = ui.input(|input| input.viewport().close_requested());
+            match class {
+                egui::ViewportClass::EmbeddedWindow => {
+                    egui::Frame::new()
+                        .inner_margin(10.0)
+                        .show(ui, |ui| self.lyrics_window_ui(ui));
+                }
+                _ => {
+                    egui::CentralPanel::default().show(ui, |ui| self.lyrics_window_ui(ui));
+                }
+            }
+            close_requested
+        });
+        if close_requested {
+            self.show_lyrics_window = false;
+            if !self.show_lyrics {
+                self.lyrics_parsed = ParsedLyrics::default();
+                self.lyrics_track_id = None;
+                self.lyrics_pending = None;
+                self.lyrics_anim = LyricsAnimation::default();
+                self.lyrics_window_active = None;
+            }
+        }
+    }
+
+    fn lyrics_window_ui(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        let track = self.snapshot.track.clone();
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| match &track {
+                Some(track) => {
+                    ui.label(
+                        egui::RichText::new(&track.title)
+                            .strong()
+                            .size(14.0)
+                            .color(TEXT_COLOR),
+                    );
+                    let artist = track.artist_line();
+                    if !artist.is_empty() {
+                        ui.add_space(2.0);
+                        ui.label(egui::RichText::new(artist).size(11.0).color(MUTED_COLOR));
+                    }
+                }
+                None => {
+                    ui.label(
+                        egui::RichText::new("No track playing")
+                            .size(12.0)
+                            .color(MUTED_COLOR),
+                    );
+                }
+            });
+        ui.separator();
+
+        let parsed = self.lyrics_parsed.clone();
+        if parsed.lines.is_empty() {
+            let message = if self.lyrics_pending.is_some() {
+                "Loading lyrics..."
+            } else {
+                "No lyrics for this track"
+            };
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(14, 14))
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(message).size(12.0).color(MUTED_COLOR));
+                });
+            self.lyrics_window_active = None;
+            return;
+        }
+
+        let position_ms = self.effective_position_ms();
+        let active = if parsed.timed {
+            lyric_line_index(&parsed.lines, position_ms)
+        } else {
+            None
+        };
+        let scroll_to_active = active.is_some() && active != self.lyrics_window_active;
+        egui::ScrollArea::vertical()
+            .id_salt("lyrics_window_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 3.0);
+                        for (index, line) in parsed.lines.iter().enumerate() {
+                            let is_active = Some(index) == active;
+                            let row = egui::Frame::new()
+                                .fill(if is_active {
+                                    ACCENT
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .corner_radius(4.0)
+                                .inner_margin(egui::Margin::symmetric(9, 5))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    let size = if is_active { 14.5 } else { 12.5 };
+                                    let color = if is_active {
+                                        ROW_SELECTED_TEXT
+                                    } else {
+                                        TEXT_COLOR
+                                    };
+                                    ui.vertical_centered(|ui| {
+                                        let mut job = egui::text::LayoutJob::simple(
+                                            line.text.clone(),
+                                            egui::FontId::proportional(size),
+                                            color,
+                                            ui.available_width(),
+                                        );
+                                        job.halign = egui::Align::Center;
+                                        ui.add(egui::Label::new(job).selectable(true));
+                                    });
+                                });
+                            if is_active && scroll_to_active {
+                                ui.scroll_to_rect(row.response.rect, Some(egui::Align::Center));
+                            }
+                        }
+                    });
+            });
+        self.lyrics_window_active = active;
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                ui.horizontal(|ui| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    paint_icon(
+                        ui.painter(),
+                        icon_rect.shrink(1.0),
+                        Icon::Search,
+                        MUTED_COLOR,
+                        PANEL_BG,
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings_filter)
+                            .hint_text("Search settings")
+                            .desired_width(f32::INFINITY)
+                            .margin(egui::Margin::symmetric(6, 3)),
+                    );
+                });
+            });
+        ui.separator();
+
+        let body_height = ui.available_height().max(80.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            egui::Frame::new()
+                .fill(SETTINGS_SIDEBAR)
+                .inner_margin(egui::Margin::symmetric(0, 6))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_min_size(egui::vec2(
+                            SETTINGS_SIDEBAR_WIDTH,
+                            (body_height - 12.0).max(0.0),
+                        ));
+                        ui.set_max_width(SETTINGS_SIDEBAR_WIDTH);
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
+                        self.settings_sidebar_ui(ui);
+                    });
+                });
+            let (divider_rect, _) =
+                ui.allocate_exact_size(egui::vec2(1.0, body_height), egui::Sense::hover());
+            ui.painter().rect_filled(divider_rect, 0.0, CARD_STROKE);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), body_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 6.0);
+                                    self.settings_content_ui(ui);
+                                });
+                        });
+                },
+            );
+        });
+    }
+
+    fn settings_sidebar_ui(&mut self, ui: &mut egui::Ui) {
+        let searching = !self.settings_filter.trim().is_empty();
+        for tab in SettingsTab::ALL {
+            let selected = !searching && self.settings_tab == tab;
+            if settings_tab_row(ui, tab.label(), selected).clicked() {
+                self.settings_tab = tab;
+                self.settings_filter.clear();
+            }
+        }
+    }
+
+    fn settings_content_ui(&mut self, ui: &mut egui::Ui) {
+        let query = self.settings_filter.trim().to_lowercase();
+        let terms: Option<Vec<String>> = if query.is_empty() {
+            None
+        } else {
+            Some(query.split_whitespace().map(str::to_string).collect())
+        };
+
+        let Some(terms) = terms.as_deref() else {
+            settings_category_title(ui, self.settings_tab.label());
+            match self.settings_tab {
+                SettingsTab::Interface => self.settings_interface_ui(ui, None),
+                SettingsTab::Hotkeys => self.settings_hotkeys_ui(ui, None),
+            }
+            return;
+        };
+
+        let mut any = false;
+        for tab in SettingsTab::ALL {
+            if !self.settings_tab_matches(tab, terms) {
+                continue;
+            }
+            any = true;
+            let filter = if terms_match(terms, tab.label()) {
+                None
+            } else {
+                Some(terms)
+            };
+            settings_category_title(ui, tab.label());
+            match tab {
+                SettingsTab::Interface => self.settings_interface_ui(ui, filter),
+                SettingsTab::Hotkeys => self.settings_hotkeys_ui(ui, filter),
+            }
+            ui.add_space(4.0);
+        }
+        if !any {
+            ui.label(egui::RichText::new("No settings found").weak().size(11.0));
+        }
+    }
+
+    fn settings_tab_matches(&self, tab: SettingsTab, terms: &[String]) -> bool {
+        if terms_match(terms, tab.label()) {
+            return true;
+        }
+        match tab {
+            SettingsTab::Interface => terms_match(terms, SETTINGS_LANGUAGE_MATCH),
+            SettingsTab::Hotkeys => {
+                let in_app = terms_match(terms, SETTINGS_IN_APP_HEADER)
+                    || IN_APP_HOTKEYS
+                        .iter()
+                        .any(|(keys, description)| hotkey_matches(terms, keys, description));
+                let global = if self.hotkeys.enabled {
+                    let bindings = hotkeys::describe_bindings(&self.hotkeys);
+                    let no_bindings = bindings.is_empty();
+                    terms_match(terms, SETTINGS_GLOBAL_HEADER)
+                        || terms_match(terms, SETTINGS_GLOBAL_NOTE_ENABLED)
+                        || (no_bindings && terms_match(terms, SETTINGS_NO_BINDINGS))
+                        || bindings
+                            .iter()
+                            .any(|(description, combo)| hotkey_matches(terms, combo, description))
+                } else {
+                    terms_match(terms, SETTINGS_GLOBAL_HEADER)
+                        || terms_match(terms, SETTINGS_GLOBAL_NOTE_DISABLED)
+                };
+                in_app || global
+            }
+        }
+    }
+
+    fn settings_interface_ui(&mut self, ui: &mut egui::Ui, filter: Option<&[String]>) {
+        let show_language = filter.is_none_or(|terms| terms_match(terms, SETTINGS_LANGUAGE_MATCH));
+        if show_language {
             ui.horizontal(|ui| {
-                ui.monospace(*keys);
-                ui.label(*description);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 1.0);
+                    ui.label(egui::RichText::new("Language").size(11.5));
+                    ui.label(
+                        egui::RichText::new("Interface language")
+                            .size(9.5)
+                            .color(MUTED_COLOR),
+                    );
+                });
+                let mut language = self.ui_state.language;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("settings_language")
+                        .selected_text(language.label())
+                        .show_ui(ui, |ui| {
+                            for option in Language::ALL {
+                                ui.selectable_value(&mut language, option, option.label());
+                            }
+                        });
+                });
+                if language != self.ui_state.language {
+                    self.ui_state.set_language(&self.ui_state_path, language);
+                }
             });
         }
-        ui.separator();
-        ui.label(egui::RichText::new("Global (X11)").strong());
+    }
+
+    fn settings_hotkeys_ui(&mut self, ui: &mut egui::Ui, filter: Option<&[String]>) {
+        let in_app: Vec<(&str, &str)> = IN_APP_HOTKEYS
+            .iter()
+            .copied()
+            .filter(|(keys, description)| {
+                filter.is_none_or(|terms| {
+                    terms_match(terms, SETTINGS_IN_APP_HEADER)
+                        || hotkey_matches(terms, keys, description)
+                })
+            })
+            .collect();
+        if !in_app.is_empty() {
+            settings_section_title(ui, SETTINGS_IN_APP_HEADER);
+            for (keys, description) in in_app {
+                hotkey_setting_row(ui, keys, description);
+            }
+            ui.add_space(4.0);
+        }
+
+        let global_header = filter.is_none_or(|terms| terms_match(terms, SETTINGS_GLOBAL_HEADER));
         if self.hotkeys.enabled {
-            let bindings = hotkeys::describe_bindings(&self.hotkeys);
-            if bindings.is_empty() {
-                ui.label(egui::RichText::new("No bindings configured").weak());
+            let all_bindings = hotkeys::describe_bindings(&self.hotkeys);
+            let no_bindings = all_bindings.is_empty();
+            let bindings: Vec<(&str, &str)> = if global_header {
+                all_bindings.clone()
+            } else {
+                all_bindings
+                    .iter()
+                    .copied()
+                    .filter(|(description, combo)| {
+                        filter.is_none_or(|terms| hotkey_matches(terms, combo, description))
+                    })
+                    .collect()
+            };
+            let show_no_bindings = no_bindings
+                && (global_header
+                    || filter.is_none_or(|terms| terms_match(terms, SETTINGS_NO_BINDINGS)));
+            let show_note = global_header
+                || filter.is_none_or(|terms| terms_match(terms, SETTINGS_GLOBAL_NOTE_ENABLED));
+            if !bindings.is_empty() || show_no_bindings || show_note {
+                settings_section_title(ui, SETTINGS_GLOBAL_HEADER);
+                if show_no_bindings {
+                    ui.label(egui::RichText::new(SETTINGS_NO_BINDINGS).weak().size(10.5));
+                }
+                for (description, combo) in bindings {
+                    hotkey_setting_row(ui, combo, description);
+                }
+                if show_note {
+                    ui.label(
+                        egui::RichText::new(SETTINGS_GLOBAL_NOTE_ENABLED)
+                            .weak()
+                            .small(),
+                    );
+                }
             }
-            for (description, combo) in bindings {
-                ui.horizontal(|ui| {
-                    ui.monospace(combo);
-                    ui.label(description);
-                });
-            }
-            ui.label(
-                egui::RichText::new("Configured in settings.json → hotkeys")
-                    .weak()
-                    .small(),
-            );
         } else {
-            ui.label(egui::RichText::new("Disabled in settings.json").weak());
+            let show = global_header
+                || filter.is_none_or(|terms| terms_match(terms, SETTINGS_GLOBAL_NOTE_DISABLED));
+            if show {
+                settings_section_title(ui, SETTINGS_GLOBAL_HEADER);
+                ui.label(
+                    egui::RichText::new(SETTINGS_GLOBAL_NOTE_DISABLED)
+                        .weak()
+                        .size(10.5),
+                );
+            }
         }
     }
 
@@ -1801,6 +2314,7 @@ impl RumpApp {
                             && self.service != service
                         {
                             self.service = service;
+                            self.selection.clear();
                             self.reset_search_tree();
                         }
                     }
@@ -1839,6 +2353,7 @@ impl RumpApp {
                             .clicked()
                         {
                             self.tab = tab;
+                            self.selection.clear();
                         }
                     }
                 });
@@ -2104,7 +2619,8 @@ impl RumpApp {
                                         uid == &playlist.uid && kind == &playlist.kind
                                     }
                                     _ => false,
-                                }) || (source == Some("playlist") && title == playlist.title);
+                                }) || (source == Some("playlist")
+                                    && title == playlist.title);
                                 if ui
                                     .selectable_label(
                                         selected_user,
@@ -2228,11 +2744,14 @@ impl RumpApp {
                 scroll = scroll.vertical_scroll_offset(offset);
             }
             let output = scroll.show_rows(ui, QUEUE_ROW_HEIGHT, len, |ui, range| {
+                let scope = SelectionScope::Queue;
+                let selection = &mut self.selection;
                 for pos in range {
                     let Some(&(index, track)) = entries.get(pos) else {
                         continue;
                     };
                     let is_current = Some(index) == current;
+                    let is_selected = selection.is_selected(&scope, pos);
                     let text = format!(
                         "{}. {} - {}",
                         index + 1,
@@ -2243,24 +2762,33 @@ impl RumpApp {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let width = (ui.available_width() - 20.0).max(120.0);
                         let rich = if is_current {
-                            egui::RichText::new(text)
+                            egui::RichText::new(&text)
                                 .size(10.5)
-                                .strong()
+                                .color(Color32::TRANSPARENT)
+                        } else if is_selected {
+                            egui::RichText::new(&text)
+                                .size(10.5)
                                 .color(ROW_SELECTED_TEXT)
                         } else {
-                            egui::RichText::new(text).size(10.5)
+                            egui::RichText::new(&text).size(10.5)
                         };
                         let text_rich = rich.atom_grow(true).atom_align(egui::Align2::LEFT_CENTER);
-                        let row = ui.add(
-                            egui::Button::new(text_rich)
-                                .min_size(egui::vec2(width, 18.0))
-                                .selected(is_current)
-                                .small(),
-                        );
-                        if song_row_clicked(ui.ctx(), &row) {
+                        let mut row_button = egui::Button::new(text_rich)
+                            .min_size(egui::vec2(width, 18.0))
+                            .selected(is_current || is_selected)
+                            .small();
+                        if is_selected && !is_current {
+                            row_button = row_button.fill(ROW_SELECTION_FILL);
+                        }
+                        let row = ui.add(row_button);
+                        if is_current {
+                            paint_bold_button_text(ui, &row, &text, ROW_SELECTED_TEXT);
+                        }
+                        if song_row_interaction(ui, &row, selection, &scope, pos, |p| {
+                            entries.get(p).map(|(_, track)| (*track).clone())
+                        }) {
                             send_cmd(&tx, "queue_play", json!({ "index": index }));
                         }
-                        request_song_context_menu(ui, &row, track);
                         if ui
                             .add(
                                 IconButton::new(Icon::Close, egui::vec2(18.0, 18.0))
@@ -2344,12 +2872,14 @@ impl RumpApp {
         };
         self.ensure_search_groups_expanded(&response, service);
         let mut actions = Vec::new();
+        let mut selection = std::mem::take(&mut self.selection);
         egui::ScrollArea::vertical()
             .max_height(ui.available_height())
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                self.search_tree_ui(ui, service, &response, &mut actions);
+                self.search_tree_ui(ui, service, &response, &mut actions, &mut selection);
             });
+        self.selection = selection;
         self.search_results = Some(response);
         for action in actions {
             self.apply_search_action(action);
@@ -2362,6 +2892,7 @@ impl RumpApp {
         service: Service,
         response: &SearchResponse,
         actions: &mut Vec<SearchAction>,
+        selection: &mut SongSelectionState,
     ) {
         let artists: Vec<&SearchResult> = response
             .catalog
@@ -2386,7 +2917,14 @@ impl RumpApp {
                     actions,
                     |ui, actions| {
                         for artist in &artists {
-                            self.search_artist_row_ui(ui, &artist.id, &artist.name, 1, actions);
+                            self.search_artist_row_ui(
+                                ui,
+                                &artist.id,
+                                &artist.name,
+                                1,
+                                actions,
+                                selection,
+                            );
                         }
                     },
                 );
@@ -2401,7 +2939,14 @@ impl RumpApp {
                     actions,
                     |ui, actions| {
                         for album in &albums {
-                            self.search_album_row_ui(ui, &album.id, &album.name, 1, actions);
+                            self.search_album_row_ui(
+                                ui,
+                                &album.id,
+                                &album.name,
+                                1,
+                                actions,
+                                selection,
+                            );
                         }
                     },
                 );
@@ -2415,29 +2960,43 @@ impl RumpApp {
                     response.tracks.len(),
                     actions,
                     |ui, actions| {
+                        let scope = SelectionScope::SearchSongs;
                         for (index, track) in response.tracks.iter().enumerate() {
                             let label = track_display(track);
-                            let selected = is_current_track(self.snapshot.track.as_ref(), track);
-                            let row = tree_song_row(ui, 1, &label, selected);
-                            if song_row_clicked(ui.ctx(), &row) {
+                            let is_current = is_current_track(self.snapshot.track.as_ref(), track);
+                            let is_selected = selection.is_selected(&scope, index);
+                            let row = tree_song_row(
+                                ui,
+                                1,
+                                &label,
+                                is_current,
+                                is_selected,
+                            );
+                            if song_row_interaction(
+                                ui,
+                                &row,
+                                selection,
+                                &scope,
+                                index,
+                                |p| response.tracks.get(p).cloned(),
+                            ) {
                                 actions.push(SearchAction::PlayTracks {
                                     tracks: response.tracks.clone(),
                                     start: index,
                                     source: "search",
                                 });
                             }
-                            request_song_context_menu(ui, &row, track);
                         }
                     },
                 );
             }
             if !response.local.is_empty() {
                 any_group = true;
-                self.search_local_group_ui(ui, response, actions);
+                self.search_local_group_ui(ui, response, actions, selection);
             }
         } else if !response.local.is_empty() {
             any_group = true;
-            self.search_local_group_ui(ui, response, actions);
+            self.search_local_group_ui(ui, response, actions, selection);
         }
 
         if !any_group {
@@ -2450,6 +3009,7 @@ impl RumpApp {
         ui: &mut egui::Ui,
         response: &SearchResponse,
         actions: &mut Vec<SearchAction>,
+        selection: &mut SongSelectionState,
     ) {
         self.search_group_ui(
             ui,
@@ -2458,17 +3018,25 @@ impl RumpApp {
             response.local.len(),
             actions,
             |ui, actions| {
+                let scope = SelectionScope::SearchLocal;
                 for (index, track) in response.local.iter().enumerate() {
-                    let selected = is_current_track(self.snapshot.track.as_ref(), track);
-                    let row = tree_song_row(ui, 1, &track.title, selected);
-                    if song_row_clicked(ui.ctx(), &row) {
+                    let is_current = is_current_track(self.snapshot.track.as_ref(), track);
+                    let is_selected = selection.is_selected(&scope, index);
+                    let row = tree_song_row(ui, 1, &track.title, is_current, is_selected);
+                    if song_row_interaction(
+                        ui,
+                        &row,
+                        selection,
+                        &scope,
+                        index,
+                        |p| response.local.get(p).cloned(),
+                    ) {
                         actions.push(SearchAction::PlayTracks {
                             tracks: response.local.clone(),
                             start: index,
                             source: "local",
                         });
                     }
-                    request_song_context_menu(ui, &row, track);
                 }
             },
         );
@@ -2489,7 +3057,7 @@ impl RumpApp {
             tree_expand_button(ui, &key, expanded, actions);
             tree_icon(ui, Icon::Folder, MUTED_COLOR);
             let text = format!("{label} ({count})");
-            if tree_label_button(ui, &text, false)
+            if tree_label_button(ui, &text, false, false)
                 .on_hover_text("Show/hide results")
                 .clicked()
             {
@@ -2508,6 +3076,7 @@ impl RumpApp {
         name: &str,
         depth: usize,
         actions: &mut Vec<SearchAction>,
+        selection: &mut SongSelectionState,
     ) {
         let key = SearchNodeKey::Artist(id.to_string());
         let expanded = self.search_tree_expanded.contains(&key);
@@ -2516,7 +3085,7 @@ impl RumpApp {
             tree_indent(ui, depth);
             tree_expand_button(ui, &key, expanded, actions);
             tree_icon(ui, Icon::Artist, MUTED_COLOR);
-            if tree_label_button(ui, name, false)
+            if tree_label_button(ui, name, false, false)
                 .on_hover_text("Play artist top tracks")
                 .clicked()
             {
@@ -2534,7 +3103,14 @@ impl RumpApp {
                     tree_note_row(ui, depth + 1, "No albums");
                 } else {
                     for album in albums {
-                        self.search_album_row_ui(ui, &album.id, &album.title, depth + 1, actions);
+                        self.search_album_row_ui(
+                            ui,
+                            &album.id,
+                            &album.title,
+                            depth + 1,
+                            actions,
+                            selection,
+                        );
                     }
                 }
             }
@@ -2548,6 +3124,7 @@ impl RumpApp {
         title: &str,
         depth: usize,
         actions: &mut Vec<SearchAction>,
+        selection: &mut SongSelectionState,
     ) {
         let key = SearchNodeKey::Album(id.to_string());
         let expanded = self.search_tree_expanded.contains(&key);
@@ -2556,7 +3133,7 @@ impl RumpApp {
             tree_indent(ui, depth);
             tree_expand_button(ui, &key, expanded, actions);
             tree_icon(ui, Icon::Album, MUTED_COLOR);
-            if tree_label_button(ui, title, false)
+            if tree_label_button(ui, title, false, false)
                 .on_hover_text("Play album")
                 .clicked()
             {
@@ -2573,18 +3150,32 @@ impl RumpApp {
                 if tracks.is_empty() {
                     tree_note_row(ui, depth + 1, "No tracks");
                 } else {
+                    let scope = SelectionScope::AlbumTracks(id.to_string());
                     for (index, track) in tracks.iter().enumerate() {
                         let label = track_display(track);
-                        let selected = is_current_track(self.snapshot.track.as_ref(), track);
-                        let row = tree_song_row(ui, depth + 1, &label, selected);
-                        if song_row_clicked(ui.ctx(), &row) {
+                        let is_current = is_current_track(self.snapshot.track.as_ref(), track);
+                        let is_selected = selection.is_selected(&scope, index);
+                        let row = tree_song_row(
+                            ui,
+                            depth + 1,
+                            &label,
+                            is_current,
+                            is_selected,
+                        );
+                        if song_row_interaction(
+                            ui,
+                            &row,
+                            selection,
+                            &scope,
+                            index,
+                            |p| tracks.get(p).cloned(),
+                        ) {
                             actions.push(SearchAction::PlayTracks {
                                 tracks: tracks.clone(),
                                 start: index,
                                 source: "search",
                             });
                         }
-                        request_song_context_menu(ui, &row, track);
                     }
                 }
             }
@@ -2614,30 +3205,45 @@ impl RumpApp {
                 .max_height(ui.available_height())
                 .auto_shrink([false, false])
                 .show_rows(ui, 20.0, len, |ui, range| {
+                    let scope = SelectionScope::History;
+                    let selection = &mut self.selection;
                     for pos in range {
                         let Some(entry) = entries.get(pos).copied() else {
                             continue;
                         };
                         let is_current = is_current_track(current_track, &entry.track);
+                        let is_selected = selection.is_selected(&scope, pos);
                         let label = format!(
                             "{} - {}",
                             truncate(&entry.track.artist_line(), 20),
                             truncate(&entry.track.title, 30)
                         );
                         let rich = if is_current {
-                            egui::RichText::new(label)
+                            egui::RichText::new(&label)
                                 .size(10.5)
-                                .strong()
+                                .color(Color32::TRANSPARENT)
+                        } else if is_selected {
+                            egui::RichText::new(&label)
+                                .size(10.5)
                                 .color(ROW_SELECTED_TEXT)
                         } else {
-                            egui::RichText::new(label).size(10.5)
+                            egui::RichText::new(&label).size(10.5)
                         };
-                        let row = ui.add(egui::Button::new(rich).selected(is_current).small());
-                        if song_row_clicked(ui.ctx(), &row) {
-                            let tracks: Vec<Track> = entries
-                                .iter()
-                                .map(|entry| entry.track.clone())
-                                .collect();
+                        let mut row_button = egui::Button::new(rich)
+                            .selected(is_current || is_selected)
+                            .small();
+                        if is_selected && !is_current {
+                            row_button = row_button.fill(ROW_SELECTION_FILL);
+                        }
+                        let row = ui.add(row_button);
+                        if is_current {
+                            paint_bold_button_text(ui, &row, &label, ROW_SELECTED_TEXT);
+                        }
+                        if song_row_interaction(ui, &row, selection, &scope, pos, |p| {
+                            entries.get(p).map(|entry| entry.track.clone())
+                        }) {
+                            let tracks: Vec<Track> =
+                                entries.iter().map(|entry| entry.track.clone()).collect();
                             send_cmd(
                                 &tx,
                                 "play_tracks",
@@ -2649,7 +3255,6 @@ impl RumpApp {
                                 }),
                             );
                         }
-                        request_song_context_menu(ui, &row, &entry.track);
                     }
                 });
         }
@@ -2756,14 +3361,17 @@ impl RumpApp {
                 });
         if show_lyrics {
             let position_ms = self.effective_position_ms();
-            paint_lyrics_overlay(
+            if let Some(panel) = paint_lyrics_overlay(
                 ui,
                 &painter,
                 inner,
                 &self.lyrics_parsed,
                 position_ms,
                 &mut self.lyrics_anim,
-            );
+            ) && lyrics_full_button_ui(ui, panel)
+            {
+                self.show_lyrics_window = true;
+            }
             if self.lyrics_anim.transition.is_some() {
                 ui.ctx().request_repaint();
             }
@@ -2924,7 +3532,7 @@ fn paint_lyrics_panel(clip: &egui::Painter, panel: egui::Rect) {
 }
 
 /// Draws the lyrics panel over the visualizer: timed lyrics show the current
-/// line plus the next one on a frosted backdrop.
+/// line plus the next one on a frosted backdrop. Returns the panel rect when drawn.
 fn paint_lyrics_overlay(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
@@ -2932,13 +3540,12 @@ fn paint_lyrics_overlay(
     parsed: &ParsedLyrics,
     position_ms: u64,
     anim: &mut LyricsAnimation,
-) {
+) -> Option<egui::Rect> {
     if inner.width() < 24.0 || inner.height() < 16.0 || parsed.lines.is_empty() {
-        return;
+        return None;
     }
     if parsed.timed {
-        paint_timed_lyrics(painter, inner, parsed, position_ms, anim);
-        return;
+        return paint_timed_lyrics(painter, inner, parsed, position_ms, anim);
     }
     let text = parsed
         .lines
@@ -2946,7 +3553,48 @@ fn paint_lyrics_overlay(
         .map(|line| line.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    paint_plain_lyrics(ui, painter, inner, &text);
+    paint_plain_lyrics(ui, painter, inner, &text)
+}
+
+/// Small button in the bottom-right corner of the lyrics panel that opens the
+/// full lyrics window.
+fn lyrics_full_button_ui(ui: &mut egui::Ui, panel: egui::Rect) -> bool {
+    let size = 16.0;
+    let inset = 3.0;
+    let rect = egui::Rect::from_min_size(
+        panel.max - egui::vec2(size + inset, size + inset),
+        egui::vec2(size, size),
+    );
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with("lyrics_full_button"),
+        egui::Sense::click(),
+    );
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+    let fill = if pressed {
+        Color32::from_rgba_unmultiplied(18, 22, 28, 240)
+    } else if hovered {
+        Color32::from_rgba_unmultiplied(18, 22, 28, 205)
+    } else {
+        Color32::from_rgba_unmultiplied(18, 22, 28, 140)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, fill);
+    let c = rect.center();
+    let d = size * 0.26;
+    let stroke = egui::Stroke::new(1.4, Color32::from_rgb(245, 250, 255));
+    let a = c + egui::vec2(-d, d);
+    let b = c + egui::vec2(d, -d);
+    painter.line_segment([a, b], stroke);
+    painter.line_segment([b, b + egui::vec2(-d * 0.75, 0.0)], stroke);
+    painter.line_segment([b, b + egui::vec2(0.0, d * 0.75)], stroke);
+    painter.line_segment([a, a + egui::vec2(d * 0.75, 0.0)], stroke);
+    painter.line_segment([a, a + egui::vec2(0.0, -d * 0.75)], stroke);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Open full lyrics")
+        .clicked()
 }
 
 fn lyric_color(alpha: u8) -> Color32 {
@@ -2997,11 +3645,11 @@ fn paint_timed_lyrics(
     parsed: &ParsedLyrics,
     position_ms: u64,
     anim: &mut LyricsAnimation,
-) {
+) -> Option<egui::Rect> {
     let Some(index) = lyric_line_index(&parsed.lines, position_ms) else {
         anim.last_index = None;
         anim.transition = None;
-        return;
+        return None;
     };
     if anim.last_index != Some(index) {
         if let Some(last) = anim.last_index
@@ -3149,7 +3797,7 @@ fn paint_timed_lyrics(
                 next_font,
             );
         }
-        return;
+        return Some(panel);
     }
     let current_x = center_x - current_size.x / 2.0;
     paint_lyric_galley(
@@ -3171,9 +3819,15 @@ fn paint_timed_lyrics(
             next_font.unwrap_or(current_font),
         );
     }
+    Some(panel)
 }
 
-fn paint_plain_lyrics(ui: &mut egui::Ui, painter: &egui::Painter, inner: egui::Rect, text: &str) {
+fn paint_plain_lyrics(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    inner: egui::Rect,
+    text: &str,
+) -> Option<egui::Rect> {
     let text_color = Color32::from_rgb(18, 22, 28);
     let padding = egui::vec2(10.0, 5.0);
     let max_size = inner.size() - egui::vec2(4.0, 4.0);
@@ -3222,6 +3876,7 @@ fn paint_plain_lyrics(ui: &mut egui::Ui, painter: &egui::Painter, inner: egui::R
                 });
         });
     }
+    Some(panel)
 }
 
 fn widget_frame<R>(
@@ -3328,6 +3983,9 @@ impl eframe::App for RumpApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.sync_model();
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.selection.clear();
+        }
         for action in hotkeys::poll_in_app(&ctx) {
             self.apply_hotkey(action);
         }
@@ -3344,10 +4002,16 @@ impl eframe::App for RumpApp {
                 });
             });
         self.add_to_playlist_window(&ctx);
-        if let Some((action, track)) = song_context_menu_ui(&ctx) {
+        self.settings_window(&ctx);
+        self.lyrics_window(&ctx);
+        if let Some((action, tracks)) = song_context_menu_ui(&ctx) {
             match action {
-                SongContextMenuAction::AddToPlaylist => self.open_add_to_playlist(&track),
-                SongContextMenuAction::Wave => self.start_wave_by_track(&track),
+                SongContextMenuAction::AddToPlaylist => self.open_add_to_playlist(&tracks),
+                SongContextMenuAction::Wave => {
+                    if let Some(track) = tracks.first() {
+                        self.start_wave_by_track(track);
+                    }
+                }
             }
         }
         self.track_window_size(&ctx);
@@ -3362,7 +4026,8 @@ impl eframe::App for RumpApp {
             || self.login_rx.is_some()
             || self.playlists_rx.is_some()
             || !self.search_loads.is_empty()
-            || self.add_to_playlist
+            || self
+                .add_to_playlist
                 .as_ref()
                 .is_some_and(|dialog| dialog.pending.is_some());
         if active || busy {
@@ -3406,6 +4071,82 @@ fn truncate(text: &str, max_chars: usize) -> String {
     truncated
 }
 
+fn terms_match(terms: &[String], haystack: &str) -> bool {
+    let haystack = haystack.to_lowercase();
+    terms.iter().all(|term| haystack.contains(term))
+}
+
+fn hotkey_matches(terms: &[String], keys: &str, description: &str) -> bool {
+    terms_match(terms, &format!("{keys} {description}"))
+}
+
+fn settings_tab_row(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::click());
+    let hovered = response.hovered();
+    if selected {
+        ui.painter().rect_filled(rect, 0.0, ACCENT);
+        let bar = egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height()));
+        ui.painter().rect_filled(bar, 0.0, LCD_GREEN);
+    } else if hovered {
+        ui.painter().rect_filled(rect, 0.0, BUTTON_HOVER);
+    }
+    let color = if selected {
+        ROW_SELECTED_TEXT
+    } else {
+        TEXT_COLOR
+    };
+    ui.painter().text(
+        egui::pos2(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(11.5),
+        color,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn settings_category_title(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(1.0);
+    ui.label(
+        egui::RichText::new(title)
+            .strong()
+            .size(13.0)
+            .color(TEXT_COLOR),
+    );
+    ui.add_space(1.0);
+}
+
+fn settings_section_title(ui: &mut egui::Ui, title: &str) {
+    ui.label(
+        egui::RichText::new(title)
+            .strong()
+            .size(10.5)
+            .color(MUTED_COLOR),
+    );
+}
+
+fn hotkey_setting_row(ui: &mut egui::Ui, keys: &str, description: &str) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(description).size(11.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::Frame::new()
+                .fill(LCD_BG)
+                .stroke(egui::Stroke::new(1.0, LCD_BORDER))
+                .corner_radius(3)
+                .inner_margin(egui::Margin::symmetric(5, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(keys)
+                            .monospace()
+                            .size(9.5)
+                            .color(LCD_GREEN),
+                    );
+                });
+        });
+    });
+}
+
 fn track_display(track: &Track) -> String {
     if track.artists.is_empty() {
         track.title.clone()
@@ -3438,8 +4179,8 @@ fn song_context_menu_id() -> egui::Id {
     egui::Id::unique("rump_song_context_menu_state")
 }
 
-fn request_song_context_menu(ui: &egui::Ui, response: &egui::Response, track: &Track) {
-    if !response.secondary_clicked() {
+fn request_song_context_menu(ui: &egui::Ui, response: &egui::Response, tracks: Vec<Track>) {
+    if !response.secondary_clicked() || tracks.is_empty() {
         return;
     }
     let pos = response
@@ -3450,12 +4191,45 @@ fn request_song_context_menu(ui: &egui::Ui, response: &egui::Response, track: &T
         data.insert_temp(
             song_context_menu_id(),
             SongContextMenuState {
-                track: track.clone(),
+                tracks,
                 pos,
                 item_rects: Vec::new(),
             },
         );
     });
+}
+
+/// Handles Ctrl+click selection toggling, Shift+click range selection and
+/// right-click menu requests for one song row. Returns true when a plain click
+/// should activate (play) the row.
+fn song_row_interaction(
+    ui: &egui::Ui,
+    row: &egui::Response,
+    selection: &mut SongSelectionState,
+    scope: &SelectionScope,
+    pos: usize,
+    track_at: impl Fn(usize) -> Option<Track>,
+) -> bool {
+    let mut activate = false;
+    if song_row_clicked(ui.ctx(), row) {
+        let (shift, ctrl) = ui.input(|input| {
+            (
+                input.modifiers.shift,
+                input.modifiers.ctrl || input.modifiers.command,
+            )
+        });
+        selection.primary_click(scope, pos, shift, ctrl);
+        activate = !shift && !ctrl;
+    }
+    if row.secondary_clicked() {
+        let positions = selection.right_click(scope, pos);
+        let tracks: Vec<Track> = positions
+            .into_iter()
+            .filter_map(&track_at)
+            .collect();
+        request_song_context_menu(ui, row, tracks);
+    }
+    activate
 }
 
 fn song_context_menu_blocks_pointer(ctx: &egui::Context) -> bool {
@@ -3472,7 +4246,7 @@ fn song_row_clicked(ctx: &egui::Context, response: &egui::Response) -> bool {
 /// Draws the app-owned song context menu. It is intentionally non-interactable
 /// so its items can be hit-tested manually while row clicks are suppressed
 /// until the dismissing click completes.
-fn song_context_menu_ui(ctx: &egui::Context) -> Option<(SongContextMenuAction, Track)> {
+fn song_context_menu_ui(ctx: &egui::Context) -> Option<(SongContextMenuAction, Vec<Track>)> {
     let mut state =
         ctx.data(|data| data.get_temp::<SongContextMenuState>(song_context_menu_id()))?;
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -3480,11 +4254,20 @@ fn song_context_menu_ui(ctx: &egui::Context) -> Option<(SongContextMenuAction, T
         return None;
     }
 
-    let enabled = track_yandex_id(&state.track).is_some();
+    let all_yandex = !state.tracks.is_empty()
+        && state
+            .tracks
+            .iter()
+            .all(|track| track_yandex_id(track).is_some());
+    let single = state.tracks.len() == 1;
     let items = [
         ("Add to the playlist", SongContextMenuAction::AddToPlaylist),
         ("Wave by the song", SongContextMenuAction::Wave),
     ];
+    let item_enabled = |action: SongContextMenuAction| match action {
+        SongContextMenuAction::AddToPlaylist => all_yandex,
+        SongContextMenuAction::Wave => all_yandex && single,
+    };
     let font = egui::FontId::proportional(10.5);
     let item_height = 20.0_f32;
     let item_pad_x = 8.0_f32;
@@ -3541,6 +4324,7 @@ fn song_context_menu_ui(ctx: &egui::Context) -> Option<(SongContextMenuAction, T
                 egui::StrokeKind::Inside,
             );
             for (index, (label, action)) in items.iter().enumerate() {
+                let enabled = item_enabled(*action);
                 let item_rect = egui::Rect::from_min_size(
                     egui::pos2(
                         rect.left() + panel_pad.x,
@@ -3576,7 +4360,7 @@ fn song_context_menu_ui(ctx: &egui::Context) -> Option<(SongContextMenuAction, T
     let over_item = pointer.is_some_and(|p| item_rects.iter().any(|rect| rect.contains(p)));
     if let Some(action) = clicked_action {
         ctx.data_mut(|data| data.remove::<SongContextMenuState>(song_context_menu_id()));
-        return Some((action, state.track.clone()));
+        return Some((action, state.tracks.clone()));
     }
     let close = if primary_released && !over_item {
         true
@@ -3623,31 +4407,76 @@ fn tree_icon(ui: &mut egui::Ui, icon: Icon, color: Color32) {
     paint_icon(ui.painter(), rect.shrink(1.0), icon, color, CARD_FILL);
 }
 
-fn tree_label_button(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
+fn tree_label_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    current: bool,
+    selected: bool,
+) -> egui::Response {
     let width = (ui.available_width() - 2.0).max(40.0);
     let max_chars = ((width / 5.8).floor() as usize).max(6);
     let label = truncate(text, max_chars);
-    let mut rich = egui::RichText::new(label).size(10.5);
-    if selected {
-        rich = rich.strong().color(ROW_SELECTED_TEXT);
+    let mut rich = egui::RichText::new(&label).size(10.5);
+    if current {
+        rich = rich.color(Color32::TRANSPARENT);
+    } else if selected {
+        rich = rich.color(ROW_SELECTED_TEXT);
     }
-    ui.add(
+    let mut button =
         egui::Button::new(rich.atom_grow(true).atom_align(egui::Align2::LEFT_CENTER))
             .min_size(egui::vec2(width, 17.0))
-            .selected(selected)
-            .small(),
-    )
+            .selected(current || selected)
+            .small();
+    if selected && !current {
+        button = button.fill(ROW_SELECTION_FILL);
+    }
+    let row = ui.add(button);
+    if current {
+        paint_bold_button_text(ui, &row, &label, ROW_SELECTED_TEXT);
+    }
+    row
 }
 
-fn tree_song_row(ui: &mut egui::Ui, depth: usize, label: &str, selected: bool) -> egui::Response {
+fn tree_song_row(
+    ui: &mut egui::Ui,
+    depth: usize,
+    label: &str,
+    current: bool,
+    selected: bool,
+) -> egui::Response {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(2.0, 1.0);
         tree_indent(ui, depth);
         ui.add_space(18.0);
         tree_icon(ui, Icon::Song, MUTED_COLOR);
-        tree_label_button(ui, label, selected)
+        tree_label_button(ui, label, current, selected)
     })
     .inner
+}
+
+/// egui's bundled fonts have no bold face, so bold is synthesized by
+/// overpainting the label with a sub-pixel offset.
+fn paint_bold_button_text(
+    ui: &egui::Ui,
+    row: &egui::Response,
+    text: &str,
+    color: Color32,
+) {
+    let rect = row.rect;
+    let pos = egui::pos2(
+        rect.left() + ui.spacing().button_padding.x,
+        rect.center().y,
+    );
+    let font = egui::FontId::proportional(10.5);
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.text(pos, egui::Align2::LEFT_CENTER, text, font.clone(), color);
+    painter.text(
+        pos + egui::vec2(0.45, 0.0),
+        egui::Align2::LEFT_CENTER,
+        text,
+        font,
+        color,
+    );
 }
 
 fn tree_loading_row(ui: &mut egui::Ui, depth: usize) {
@@ -3811,5 +4640,59 @@ mod tests {
         assert!(is_current_track(Some(&track), &track));
         assert!(!is_current_track(Some(&other), &track));
         assert!(!is_current_track(None, &track));
+    }
+
+    #[test]
+    fn shift_click_selects_range_from_anchor() {
+        let mut selection = SongSelectionState::default();
+        let scope = SelectionScope::Queue;
+        selection.primary_click(&scope, 3, false, false);
+        assert!(!selection.is_selected(&scope, 3));
+        selection.primary_click(&scope, 1, true, false);
+        assert!(selection.is_selected(&scope, 1));
+        assert!(selection.is_selected(&scope, 2));
+        assert!(selection.is_selected(&scope, 3));
+        assert!(!selection.is_selected(&scope, 0));
+        assert!(!selection.is_selected(&scope, 4));
+    }
+
+    #[test]
+    fn right_click_keeps_selection_or_selects_single_row() {
+        let mut selection = SongSelectionState::default();
+        let scope = SelectionScope::History;
+        selection.primary_click(&scope, 2, true, false);
+        selection.primary_click(&scope, 4, true, false);
+        assert_eq!(selection.right_click(&scope, 3), vec![2, 3, 4]);
+        assert_eq!(selection.right_click(&scope, 0), vec![0]);
+        assert!(!selection.is_selected(&scope, 3));
+        assert!(selection.is_selected(&scope, 0));
+    }
+
+    #[test]
+    fn selection_does_not_span_scopes() {
+        let mut selection = SongSelectionState::default();
+        let queue = SelectionScope::Queue;
+        let search = SelectionScope::SearchSongs;
+        selection.primary_click(&queue, 1, true, false);
+        selection.primary_click(&search, 3, true, false);
+        assert!(!selection.is_selected(&queue, 1));
+        assert!(selection.is_selected(&search, 3));
+    }
+
+    #[test]
+    fn ctrl_click_toggles_selection_and_keeps_other_rows() {
+        let mut selection = SongSelectionState::default();
+        let scope = SelectionScope::Queue;
+        selection.primary_click(&scope, 2, false, true);
+        selection.primary_click(&scope, 5, false, true);
+        assert!(selection.is_selected(&scope, 2));
+        assert!(selection.is_selected(&scope, 5));
+        selection.primary_click(&scope, 2, false, true);
+        assert!(!selection.is_selected(&scope, 2));
+        assert!(selection.is_selected(&scope, 5));
+        let search = SelectionScope::SearchSongs;
+        selection.primary_click(&search, 1, false, true);
+        assert!(!selection.is_selected(&scope, 5));
+        assert!(selection.is_selected(&search, 1));
     }
 }

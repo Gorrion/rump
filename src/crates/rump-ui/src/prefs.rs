@@ -71,11 +71,31 @@ pub fn clamp_window_size(width: f32, height: f32) -> [f32; 2] {
     [width, height]
 }
 
+/// Interface language. Only English ships today; kept persisted for future translations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    English,
+}
+
+impl Language {
+    pub const ALL: [Language; 1] = [Language::English];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::English => "English",
+        }
+    }
+}
+
 /// UI-owned preferences kept separate from core `settings.json` so daemon saves cannot clobber them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiState {
     pub last_playlist: Option<SelectedPlaylist>,
+    /// Interface language.
+    pub language: Language,
     /// Last persisted inner window width in points.
     pub window_width: Option<f32>,
     /// Last persisted inner window height in points.
@@ -98,6 +118,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             last_playlist: None,
+            language: Language::English,
             window_width: None,
             window_height: None,
             show_controls: true,
@@ -158,6 +179,20 @@ impl UiState {
             return;
         }
         self.last_playlist = playlist;
+        if let Err(err) = self.save(path) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to save UI state"
+            );
+        }
+    }
+
+    pub fn set_language(&mut self, path: &Path, language: Language) {
+        if self.language == language {
+            return;
+        }
+        self.language = language;
         if let Err(err) = self.save(path) {
             tracing::warn!(
                 path = %path.display(),

@@ -139,6 +139,7 @@ async fn serve_unix(socket_path: &Path, engine: Engine) -> Result<()> {
             socket_path.display()
         ))
     })?;
+    let _guard = SocketFileGuard(socket_path.to_path_buf());
     set_socket_permissions(socket_path)?;
 
     loop {
@@ -196,6 +197,7 @@ async fn serve_windows(socket_path: &Path, engine: Engine) -> Result<()> {
             socket_path.display()
         ))
     })?;
+    let _guard = SocketFileGuard(socket_path.to_path_buf());
     tracing::info!(port, file = %socket_path.display(), "IPC loopback listener ready");
 
     loop {
@@ -217,9 +219,13 @@ async fn serve_windows(socket_path: &Path, engine: Engine) -> Result<()> {
     }
 }
 
-/// Remove the socket/port file created by this daemon on shutdown.
-pub fn cleanup_socket(socket_path: &Path) {
-    let _ = std::fs::remove_file(socket_path);
+/// Removes the socket/port file only when the process that bound it exits or is cancelled.
+struct SocketFileGuard(PathBuf);
+
+impl Drop for SocketFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 #[cfg(unix)]

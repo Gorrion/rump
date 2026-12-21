@@ -1,6 +1,7 @@
 use eframe::egui::Color32;
 
 pub const PANEL_BG: Color32 = Color32::from_rgb(12, 14, 19);
+pub const SETTINGS_SIDEBAR: Color32 = Color32::from_rgb(20, 23, 30);
 pub const CARD_FILL: Color32 = Color32::from_rgb(38, 42, 54);
 pub const CARD_STROKE: Color32 = Color32::from_rgb(8, 9, 13);
 pub const BEVEL_LIGHT: Color32 = Color32::from_rgb(104, 112, 140);
@@ -16,8 +17,10 @@ pub const LCD_TITLE: Color32 = Color32::from_rgb(236, 255, 242);
 pub const LCD_ARTIST: Color32 = Color32::from_rgb(96, 206, 140);
 /// Darker inset behind the song title.
 pub const LCD_INSET: Color32 = Color32::from_rgb(2, 10, 6);
-/// Text color for the selected/current playlist row on the green accent background.
+/// Text color for the selected/current playlist row on the accent backgrounds.
 pub const ROW_SELECTED_TEXT: Color32 = Color32::from_rgb(248, 255, 250);
+/// Background for multi-selected rows, distinct from the green currently playing row.
+pub const ROW_SELECTION_FILL: Color32 = Color32::from_rgb(42, 92, 148);
 
 pub const BUTTON_FILL: Color32 = Color32::from_rgb(56, 62, 80);
 pub const BUTTON_HOVER: Color32 = Color32::from_rgb(74, 82, 106);

@@ -102,7 +102,7 @@ The UI reconnects automatically if the daemon restarts, shuts down a daemon it s
 
 `rump-ui` opens a single compact window (app id `rump`) with widgets stacked vertically and persisted visibility:
 
-- **Toolbar** — app icon/name, connection LED, widget toggles (`Controls`, `EQ`, `Playlist`, `Viz`, `Lyrics`), and a `Keys` menu listing all shortcuts.
+- **Toolbar** — app icon/name, connection LED, widget toggles (`Controls`, `EQ`, `Playlist`, `Viz`, `Lyrics`), and a settings icon that opens a separate window with interface language selection and the hotkey reference.
 - **Controls** — LCD-style time and track readout with status, seek bar, previous/play-pause/stop/next, repeat mode, volume, Like/Dislike, Yandex connection indicator, and error/status notices. Like/Dislike are enabled only for Yandex tracks when Yandex is configured.
 - **Playlist** — `Yandex` / `Local` service switch. The Yandex section provides login/logout, a filterable playlist picker (My Wave, Liked, recent song-seeded waves, user playlists), and refresh. Tabs:
   - **Queue** — click to play, `x` to remove, automatically follows the current track.
@@ -367,7 +367,7 @@ UI автоматически переподключается при перез
 
 `rump-ui` открывает одно компактное окно (app id `rump`) с вертикально расположенными виджетами, видимость которых сохраняется:
 
-- **Панель инструментов** — иконка и название приложения, индикатор подключения, переключатели виджетов (`Controls`, `EQ`, `Playlist`, `Viz`, `Lyrics`) и меню `Keys` со списком всех горячих клавиш.
+- **Панель инструментов** — иконка и название приложения, индикатор подключения, переключатели виджетов (`Controls`, `EQ`, `Playlist`, `Viz`, `Lyrics`) и иконка настроек, открывающая отдельное окно с выбором языка интерфейса и списком горячих клавиш.
 - **Controls (управление)** — LCD-индикатор времени и трека со статусом, полоса перемотки, кнопки «предыдущий / плей-пауза / стоп / следующий», режим повтора, громкость, Like/Dislike, индикатор подключения Yandex и сообщения об ошибках/статусе. Like/Dislike доступны только для треков Yandex при настроенном аккаунте.
 - **Playlist (плейлист)** — переключатель сервисов `Yandex` / `Local`. В разделе Yandex есть вход/выход, фильтруемый выбор плейлиста («Моя волна», «Мне нравится», недавние волны по трекам, пользовательские плейлисты) и обновление списка. Вкладки:
   - **Queue** — клик запускает трек, `x` удаляет его из очереди; список автоматически следит за текущим треком.

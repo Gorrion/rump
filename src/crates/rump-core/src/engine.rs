@@ -527,12 +527,31 @@ impl Engine {
     }
 
     pub async fn add_track_to_playlist(&self, uid: &str, kind: &str, track: &Track) -> Result<()> {
-        self.inner
-            .yandex
-            .add_track_to_playlist(uid, kind, track)
-            .await?;
-        self.inner
-            .emit_message(MessageLevel::Info, "Added to playlist");
+        self.add_tracks_to_playlist(uid, kind, std::slice::from_ref(track))
+            .await
+    }
+
+    pub async fn add_tracks_to_playlist(
+        &self,
+        uid: &str,
+        kind: &str,
+        tracks: &[Track],
+    ) -> Result<()> {
+        if tracks.is_empty() {
+            return Err(RumpError::Invalid("no tracks to add".into()));
+        }
+        for track in tracks {
+            self.inner
+                .yandex
+                .add_track_to_playlist(uid, kind, track)
+                .await?;
+        }
+        let message = if tracks.len() == 1 {
+            "Added to playlist".to_string()
+        } else {
+            format!("Added {} tracks to playlist", tracks.len())
+        };
+        self.inner.emit_message(MessageLevel::Info, message);
         Ok(())
     }
 
@@ -541,24 +560,40 @@ impl Engine {
         title: &str,
         track: &Track,
     ) -> Result<PlaylistSummary> {
+        self.create_playlist_with_tracks(title, std::slice::from_ref(track))
+            .await
+    }
+
+    pub async fn create_playlist_with_tracks(
+        &self,
+        title: &str,
+        tracks: &[Track],
+    ) -> Result<PlaylistSummary> {
         let title = title.trim();
         if title.is_empty() {
             return Err(RumpError::Invalid("playlist title is required".into()));
         }
-        if yandex_track_id(track).is_none() {
+        if tracks.is_empty() {
+            return Err(RumpError::Invalid("no tracks to add".into()));
+        }
+        if tracks.iter().any(|track| yandex_track_id(track).is_none()) {
             return Err(RumpError::Invalid(
                 "only Yandex tracks can be added to playlists".into(),
             ));
         }
         let playlist = self.inner.yandex.create_playlist(title).await?;
-        self.inner
-            .yandex
-            .add_track_to_playlist(&playlist.uid, &playlist.kind, track)
-            .await?;
-        self.inner.emit_message(
-            MessageLevel::Info,
-            format!("Added to \"{}\"", playlist.title),
-        );
+        for track in tracks {
+            self.inner
+                .yandex
+                .add_track_to_playlist(&playlist.uid, &playlist.kind, track)
+                .await?;
+        }
+        let message = if tracks.len() == 1 {
+            format!("Added to \"{}\"", playlist.title)
+        } else {
+            format!("Added {} tracks to \"{}\"", tracks.len(), playlist.title)
+        };
+        self.inner.emit_message(MessageLevel::Info, message);
         Ok(playlist)
     }
 

@@ -7,9 +7,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use rump_core::ipc::{BlockingStream, connect_blocking};
-use rump_core::{
-    Event, HistoryEntry, MessageLevel, PlayerSnapshot, QueueSnapshot, VizFrame,
-};
+use rump_core::{Event, HistoryEntry, MessageLevel, PlayerSnapshot, QueueSnapshot, VizFrame};
 use serde_json::Value;
 
 use crate::tray::TrayHandle;

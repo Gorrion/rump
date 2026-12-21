@@ -350,8 +350,8 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<D
             let kind = params
                 .id_str("kind")
                 .ok_or_else(|| RumpError::Invalid("missing parameter 'kind'".into()))?;
-            let track = params.track("track")?;
-            engine.add_track_to_playlist(&uid, &kind, &track).await?;
+            let tracks = params.tracks()?;
+            engine.add_tracks_to_playlist(&uid, &kind, &tracks).await?;
             Ok(Reply::Value(json!({ "added": true })))
         }
         "playlist_create" | "create_playlist" => {
@@ -360,8 +360,8 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<D
                 .map(str::trim)
                 .filter(|title| !title.is_empty())
                 .ok_or_else(|| RumpError::Invalid("missing parameter 'title'".into()))?;
-            let track = params.track("track")?;
-            let playlist = engine.create_playlist_with_track(title, &track).await?;
+            let tracks = params.tracks()?;
+            let playlist = engine.create_playlist_with_tracks(title, &tracks).await?;
             to_json(&playlist)
         }
         "artists" | "user_artists" => to_json(&engine.user_artists().await?),
@@ -640,6 +640,18 @@ impl<'a> Params<'a> {
             .ok_or_else(|| RumpError::Invalid(format!("missing parameter '{key}'")))?;
         serde_json::from_value(value.clone())
             .map_err(|err| RumpError::Invalid(format!("invalid parameter '{key}': {err}")))
+    }
+
+    fn tracks(&self) -> Result<Vec<Track>> {
+        if let Some(value) = self.get("tracks") {
+            let tracks: Vec<Track> = serde_json::from_value(value.clone())
+                .map_err(|err| RumpError::Invalid(format!("invalid parameter 'tracks': {err}")))?;
+            if tracks.is_empty() {
+                return Err(RumpError::Invalid("parameter 'tracks' is empty".into()));
+            }
+            return Ok(tracks);
+        }
+        Ok(vec![self.track("track")?])
     }
 
     /// Accepts string ids and numeric ids (Yandex often returns numbers).

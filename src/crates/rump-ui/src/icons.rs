@@ -25,6 +25,7 @@ pub enum Icon {
     ChevronRight,
     ChevronDown,
     Folder,
+    Settings,
 }
 
 pub fn paint_icon(
@@ -193,6 +194,24 @@ pub fn paint_icon(
                 1.0,
                 color,
             );
+        }
+        Icon::Settings => {
+            // Gear: ring, radial teeth and an empty hub.
+            let ring_radius = 0.16;
+            let tooth_inner = 0.19;
+            let tooth_outer = 0.31;
+            painter.circle_stroke(c, ring_radius * s, Stroke::new((lw * 1.4).max(1.4), color));
+            for tooth in 0..8 {
+                let angle = tooth as f32 * std::f32::consts::TAU / 8.0;
+                let (sin, cos) = angle.sin_cos();
+                painter.line_segment(
+                    [
+                        p(tooth_inner * cos, tooth_inner * sin),
+                        p(tooth_outer * cos, tooth_outer * sin),
+                    ],
+                    Stroke::new((lw * 1.5).max(1.5), color),
+                );
+            }
         }
     }
 }
