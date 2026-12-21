@@ -3,7 +3,7 @@ Unicode true
 !include "x64.nsh"
 
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.1.0"
+  !define PRODUCT_VERSION "0.2.0"
 !endif
 !ifndef SOURCE_DIR
   !error "SOURCE_DIR must be defined"
