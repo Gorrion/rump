@@ -408,7 +408,7 @@ impl YandexProvider {
                 .fetch_tracks_with(&client, &[track_id.to_string()])
                 .await?
                 .into_iter()
-                .find_map(|fetched| fetched.album_id)
+                .find_map(|fetched| fetched.album_id.clone())
                 .ok_or_else(|| {
                     RumpError::Provider(format!("track {track_id} is missing an album id"))
                 })?,

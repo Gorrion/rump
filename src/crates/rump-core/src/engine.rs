@@ -787,16 +787,25 @@ impl Inner {
     }
 
     fn emit_state(&self) {
+        if self.events.receiver_count() == 0 {
+            return;
+        }
         let snapshot = self.snapshot();
         let _ = self.events.send(Event::State(Box::new(snapshot)));
     }
 
     fn emit_queue(&self) {
+        if self.events.receiver_count() == 0 {
+            return;
+        }
         let snapshot = self.queue_snapshot();
         let _ = self.events.send(Event::Queue(Box::new(snapshot)));
     }
 
     fn emit_history(&self) {
+        if self.events.receiver_count() == 0 {
+            return;
+        }
         let entries = lock(&self.history).entries().to_vec();
         let _ = self.events.send(Event::History(entries));
     }
@@ -948,7 +957,7 @@ impl Inner {
         if cache.len() >= LYRICS_CACHE_LIMIT {
             cache.clear();
         }
-        cache.insert(track.id, lyrics.clone());
+        cache.insert(track.id.clone(), lyrics.clone());
         Ok(lyrics)
     }
 
@@ -1512,7 +1521,7 @@ mod tests {
     use super::*;
 
     fn local_track(n: usize) -> Track {
-        Track {
+        Track::from(crate::model::TrackData {
             id: format!("t{n}"),
             title: format!("Track {n}"),
             artists: vec![],
@@ -1523,7 +1532,7 @@ mod tests {
             source: TrackSource::Local {
                 path: PathBuf::from(format!("/tmp/{n}.mp3")),
             },
-        }
+        })
     }
 
     #[tokio::test]

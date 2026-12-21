@@ -1953,12 +1953,12 @@ impl RumpApp {
 
     fn yandex_playlist_picker_ui(&mut self, ui: &mut egui::Ui, configured: bool) {
         let title = self.yandex_playlist_title();
-        let playlists = self.playlists.clone();
-        let recent_waves = self.ui_state.recent_waves.clone();
-        let selected = self.selected_playlist.clone();
-        let source = self.snapshot.source.clone();
+        let mut filter = std::mem::take(&mut self.playlist_filter);
+        let playlists = &self.playlists;
+        let recent_waves = &self.ui_state.recent_waves;
+        let selected = self.selected_playlist.as_ref();
+        let source = self.snapshot.source.as_deref();
         let loading = self.playlists_rx.is_some();
-        let mut filter = self.playlist_filter.clone();
         let mut pick: Option<SelectedPlaylist> = None;
         let mut refresh_clicked = false;
         ui.add_enabled_ui(configured, |ui| {
@@ -2025,10 +2025,10 @@ impl RumpApp {
                             ui.label(egui::RichText::new("Recent waves").weak().size(9.5));
                             for wave in matching_waves {
                                 let selected_wave = matches!(
-                                    selected.as_ref(),
+                                    selected,
                                     Some(SelectedPlaylist::Wave { track_id, .. })
                                         if track_id == &wave.track_id
-                                ) || (source.as_deref() == Some("wave")
+                                ) || (source == Some("wave")
                                     && title == wave.label);
                                 if ui
                                     .selectable_label(
@@ -2055,14 +2055,12 @@ impl RumpApp {
                                 ui.separator();
                             }
                             for playlist in matching {
-                                let selected_user =
-                                    selected.as_ref().is_some_and(|pick| match pick {
-                                        SelectedPlaylist::User { uid, kind, .. } => {
-                                            uid == &playlist.uid && kind == &playlist.kind
-                                        }
-                                        _ => false,
-                                    }) || (source.as_deref() == Some("playlist")
-                                        && title == playlist.title);
+                                let selected_user = selected.is_some_and(|pick| match pick {
+                                    SelectedPlaylist::User { uid, kind, .. } => {
+                                        uid == &playlist.uid && kind == &playlist.kind
+                                    }
+                                    _ => false,
+                                }) || (source == Some("playlist") && title == playlist.title);
                                 if ui
                                     .selectable_label(
                                         selected_user,
@@ -2297,7 +2295,7 @@ impl RumpApp {
             );
             return;
         }
-        let Some(response) = self.search_results.clone() else {
+        let Some(response) = self.search_results.take() else {
             return;
         };
         self.ensure_search_groups_expanded(&response, service);
@@ -2308,6 +2306,7 @@ impl RumpApp {
             .show(ui, |ui| {
                 self.search_tree_ui(ui, service, &response, &mut actions);
             });
+        self.search_results = Some(response);
         for action in actions {
             self.apply_search_action(action);
         }
@@ -2550,7 +2549,7 @@ impl RumpApp {
 
     fn history_tab(&mut self, ui: &mut egui::Ui) {
         let service = self.service;
-        let current_track = self.snapshot.track.clone();
+        let current_track = self.snapshot.track.as_ref();
         {
             let entries: Vec<&HistoryEntry> = self
                 .history
@@ -2566,7 +2565,6 @@ impl RumpApp {
                 return;
             }
             let tx = self.command_tx.clone();
-            let tracks: Vec<Track> = entries.iter().map(|entry| entry.track.clone()).collect();
             let len = entries.len();
             egui::ScrollArea::vertical()
                 .max_height(ui.available_height())
@@ -2576,7 +2574,7 @@ impl RumpApp {
                         let Some(entry) = entries.get(pos).copied() else {
                             continue;
                         };
-                        let is_current = is_current_track(current_track.as_ref(), &entry.track);
+                        let is_current = is_current_track(current_track, &entry.track);
                         let label = format!(
                             "{} - {}",
                             truncate(&entry.track.artist_line(), 20),
@@ -2592,11 +2590,15 @@ impl RumpApp {
                         };
                         let row = ui.add(egui::Button::new(rich).selected(is_current).small());
                         if song_row_clicked(ui.ctx(), &row) {
+                            let tracks: Vec<Track> = entries
+                                .iter()
+                                .map(|entry| entry.track.clone())
+                                .collect();
                             send_cmd(
                                 &tx,
                                 "play_tracks",
                                 json!({
-                                    "tracks": &tracks,
+                                    "tracks": tracks,
                                     "start": pos,
                                     "source": "history",
                                     "replace_queue": false
@@ -3305,7 +3307,23 @@ impl eframe::App for RumpApp {
             }
         }
         self.track_window_size(&ctx);
-        ctx.request_repaint_after(Duration::from_millis(60));
+        let active = matches!(
+            self.snapshot.status,
+            PlaybackStatus::Playing | PlaybackStatus::Loading
+        );
+        let busy = self.seek_preview.is_some()
+            || self.volume_preview.is_some()
+            || self.searching
+            || !self.notices.is_empty()
+            || self.login_rx.is_some()
+            || self.playlists_rx.is_some()
+            || !self.search_loads.is_empty()
+            || self.add_to_playlist
+                .as_ref()
+                .is_some_and(|dialog| dialog.pending.is_some());
+        if active || busy {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

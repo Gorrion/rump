@@ -7,9 +7,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use rump_core::ipc::{BlockingStream, connect_blocking};
-use rump_core::protocol::parse_server_message;
 use rump_core::{
-    Event, HistoryEntry, MessageLevel, PlayerSnapshot, QueueSnapshot, ServerMessage, VizFrame,
+    Event, HistoryEntry, MessageLevel, PlayerSnapshot, QueueSnapshot, VizFrame,
 };
 use serde_json::Value;
 
@@ -156,17 +155,19 @@ fn read_events(
         if trimmed.is_empty() {
             continue;
         }
-        match parse_server_message(trimmed) {
-            Ok(ServerMessage::Event(event)) => {
-                let state_changed = matches!(event, Event::State(_));
-                apply_event(shared, event);
-                if state_changed {
-                    refresh_tray(tray);
-                }
-                ctx.request_repaint();
+        // Subscriber streams carry events after the initial subscribe response.
+        // Parse events directly so serde doesn't buffer a whole untagged Content tree.
+        if let Ok(event) = serde_json::from_str::<Event>(trimmed) {
+            let state_changed = matches!(event, Event::State(_));
+            apply_event(shared, event);
+            if state_changed {
+                refresh_tray(tray);
             }
-            Ok(ServerMessage::Response(_)) => {}
-            Err(_) => {}
+            ctx.request_repaint();
+        }
+        // Don't keep a multi-megabyte line buffer alive after a large queue/history event.
+        if line.capacity() > 64 * 1024 {
+            line = String::with_capacity(8 * 1024);
         }
     }
 }
@@ -214,8 +215,14 @@ pub fn spawn_command_thread(
         .name("rump-ui-commands".to_string())
         .spawn(move || {
             while let Ok(command) = rx.recv() {
-                let result = rump_core::call(&socket, &command.action, command.params.clone())
-                    .map_err(|err| err.to_string());
+                let result = if command.reply.is_none() {
+                    rump_core::call_discard(&socket, &command.action, &command.params)
+                        .map(|()| Value::Null)
+                        .map_err(|err| err.to_string())
+                } else {
+                    rump_core::call(&socket, &command.action, command.params)
+                        .map_err(|err| err.to_string())
+                };
                 if let Err(err) = &result
                     && command.reply.is_none()
                 {

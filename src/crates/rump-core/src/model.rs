@@ -1,6 +1,9 @@
+use std::fmt;
+use std::ops::Deref;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Origin of a track, used to pick the right provider and cache key.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -11,9 +14,9 @@ pub enum TrackSource {
     Url { url: String },
 }
 
-/// A playable track regardless of where it comes from.
+/// Shared, immutable track payload backing [`Track`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Track {
+pub struct TrackData {
     /// Globally unique id, prefixed by source (`ym:`, `local:`, `url:`).
     pub id: String,
     pub title: String,
@@ -30,6 +33,45 @@ pub struct Track {
     pub source: TrackSource,
 }
 
+/// A playable track regardless of where it comes from.
+///
+/// Cloning is O(1): snapshots, queue events and history entries share the same
+/// immutable payload instead of duplicating all strings.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Track(Arc<TrackData>);
+
+impl fmt::Debug for Track {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Deref for Track {
+    type Target = TrackData;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Serialize for Track {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Track {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        TrackData::deserialize(deserializer).map(|data| Self(Arc::new(data)))
+    }
+}
+
+impl From<TrackData> for Track {
+    fn from(data: TrackData) -> Self {
+        Self(Arc::new(data))
+    }
+}
+
 impl Track {
     pub fn yandex(
         track_id: impl Into<String>,
@@ -41,7 +83,7 @@ impl Track {
         cover_url: Option<String>,
     ) -> Self {
         let track_id = track_id.into();
-        Self {
+        Self::from(TrackData {
             id: format!("ym:{track_id}"),
             title: title.into(),
             artists,
@@ -50,13 +92,12 @@ impl Track {
             duration_ms,
             cover_url,
             source: TrackSource::Yandex { track_id },
-        }
+        })
     }
 
     pub fn local(path: PathBuf, title: impl Into<String>, duration_ms: u64) -> Self {
-        let id = format!("local:{}", path.display());
-        Self {
-            id,
+        Self::from(TrackData {
+            id: format!("local:{}", path.display()),
             title: title.into(),
             artists: Vec::new(),
             album: None,
@@ -64,7 +105,7 @@ impl Track {
             duration_ms,
             cover_url: None,
             source: TrackSource::Local { path },
-        }
+        })
     }
 
     pub fn artist_line(&self) -> String {

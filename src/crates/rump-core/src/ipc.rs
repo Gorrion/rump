@@ -3,17 +3,18 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast;
 
-use crate::commands::dispatch;
+use crate::commands::{DispatchReply, dispatch_raw};
 use crate::engine::Engine;
 use crate::error::{Result, RumpError};
 use crate::events::Event;
-use crate::protocol::{Request, Response, ServerMessage, parse_server_message};
+use crate::protocol::{Request, Response};
 
 #[cfg(windows)]
 const WINDOWS_IPC_HOST: &str = "127.0.0.1";
@@ -244,6 +245,26 @@ where
     writer.flush().await
 }
 
+#[derive(Deserialize)]
+struct WireRequest<'a> {
+    #[serde(default)]
+    id: Option<u64>,
+    action: String,
+    #[serde(borrow, default)]
+    params: Option<&'a RawValue>,
+}
+
+#[derive(Serialize)]
+struct WireResponse<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<&'a DispatchReply>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+}
+
 async fn handle_connection<S>(stream: S, engine: Engine) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -284,10 +305,16 @@ where
             continue;
         }
 
-        let request = match serde_json::from_str::<Request>(line) {
+        let request = match serde_json::from_str::<WireRequest<'_>>(line) {
             Ok(request) => request,
             Err(err) => {
-                let response = Response::err(None, format!("invalid request JSON: {err}"));
+                let message = format!("invalid request JSON: {err}");
+                let response = WireResponse {
+                    id: None,
+                    ok: false,
+                    data: None,
+                    error: Some(&message),
+                };
                 if send_line(&mut writer, &response).await.is_err() {
                     break;
                 }
@@ -296,7 +323,13 @@ where
         };
 
         if request.action == "subscribe" {
-            let response = Response::ok(request.id, Some(json!({ "subscribed": true })));
+            let data = DispatchReply::Value(json!({ "subscribed": true }));
+            let response = WireResponse {
+                id: request.id,
+                ok: true,
+                data: Some(&data),
+                error: None,
+            };
             if send_line(&mut writer, &response).await.is_err() {
                 break;
             }
@@ -323,12 +356,30 @@ where
             continue;
         }
 
-        let response = match dispatch(&engine, &request.action, &request.params).await {
-            Ok(data) => Response::ok(request.id, Some(data)),
-            Err(err) => Response::err(request.id, err.to_string()),
-        };
-        if send_line(&mut writer, &response).await.is_err() {
-            break;
+        match dispatch_raw(&engine, &request.action, request.params).await {
+            Ok(data) => {
+                let response = WireResponse {
+                    id: request.id,
+                    ok: true,
+                    data: Some(&data),
+                    error: None,
+                };
+                if send_line(&mut writer, &response).await.is_err() {
+                    break;
+                }
+            }
+            Err(err) => {
+                let message = err.to_string();
+                let response = WireResponse {
+                    id: request.id,
+                    ok: false,
+                    data: None,
+                    error: Some(&message),
+                };
+                if send_line(&mut writer, &response).await.is_err() {
+                    break;
+                }
+            }
         }
     }
     Ok(())
@@ -380,22 +431,19 @@ impl IpcClient {
             if trimmed.is_empty() {
                 continue;
             }
-            match parse_server_message(trimmed)? {
-                ServerMessage::Response(response) => {
-                    if response.id.is_some_and(|response_id| response_id != id) {
-                        continue;
-                    }
-                    if response.ok {
-                        return Ok(response.data.unwrap_or(Value::Null));
-                    }
-                    return Err(RumpError::Remote(
-                        response
-                            .error
-                            .unwrap_or_else(|| "daemon returned an error".into()),
-                    ));
-                }
-                ServerMessage::Event(_) => continue,
+            // One-shot call connections are not subscribed, so replies are always plain responses.
+            let response: Response = serde_json::from_str(trimmed)?;
+            if response.id.is_some_and(|response_id| response_id != id) {
+                continue;
             }
+            if response.ok {
+                return Ok(response.data.unwrap_or(Value::Null));
+            }
+            return Err(RumpError::Remote(
+                response
+                    .error
+                    .unwrap_or_else(|| "daemon returned an error".into()),
+            ));
         }
     }
 
@@ -403,12 +451,77 @@ impl IpcClient {
         let data = self.call(action, params)?;
         serde_json::from_value(data).map_err(RumpError::from)
     }
+
+    /// Send a request and validate only the response envelope, skipping the payload.
+    pub fn call_discard(&mut self, action: &str, params: &Value) -> Result<()> {
+        use std::io::{BufRead, Write};
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        let request = RequestRef {
+            id: Some(id),
+            action,
+            params,
+        };
+        let mut line = serde_json::to_string(&request)?;
+        line.push('\n');
+        self.stream.write_all(line.as_bytes())?;
+        self.stream.flush()?;
+
+        let mut buffer = String::new();
+        loop {
+            buffer.clear();
+            let read = self.reader.read_line(&mut buffer)?;
+            if read == 0 {
+                return Err(RumpError::Remote(
+                    "daemon closed the IPC connection".to_string(),
+                ));
+            }
+            let trimmed = buffer.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let meta: ResponseMeta = serde_json::from_str(trimmed)?;
+            if meta.id.is_some_and(|response_id| response_id != id) {
+                continue;
+            }
+            if meta.ok {
+                return Ok(());
+            }
+            return Err(RumpError::Remote(
+                meta.error
+                    .unwrap_or_else(|| "daemon returned an error".into()),
+            ));
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RequestRef<'a> {
+    id: Option<u64>,
+    action: &'a str,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    params: &'a Value,
+}
+
+#[derive(Deserialize)]
+struct ResponseMeta {
+    #[serde(default)]
+    id: Option<u64>,
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 /// One-shot IPC call: connects, sends one request, returns the response payload.
 pub fn call(socket_path: &Path, action: &str, params: Value) -> Result<Value> {
     let mut client = IpcClient::connect(socket_path)?;
     client.call(action, params)
+}
+
+/// One-shot IPC call that skips deserializing the response payload.
+pub fn call_discard(socket_path: &Path, action: &str, params: &Value) -> Result<()> {
+    let mut client = IpcClient::connect(socket_path)?;
+    client.call_discard(action, params)
 }
 
 /// Default IPC endpoint location, honoring RUMP_SOCKET.

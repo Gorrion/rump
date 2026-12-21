@@ -112,11 +112,11 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::TrackSource;
+    use crate::model::{TrackData, TrackSource};
     use std::path::PathBuf;
 
     fn track(n: usize) -> Track {
-        Track {
+        Track::from(TrackData {
             id: format!("t{n}"),
             title: format!("Track {n}"),
             artists: vec![],
@@ -127,7 +127,7 @@ mod tests {
             source: TrackSource::Local {
                 path: PathBuf::from(format!("/tmp/{n}.mp3")),
             },
-        }
+        })
     }
 
     fn queue_of(n: usize) -> Queue {

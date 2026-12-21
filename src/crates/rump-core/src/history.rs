@@ -75,11 +75,11 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::TrackSource;
+    use crate::model::{TrackData, TrackSource};
     use std::path::PathBuf;
 
     fn track(id: &str) -> Track {
-        Track {
+        Track::from(TrackData {
             id: id.to_string(),
             title: format!("Title {id}"),
             artists: vec!["Artist".into()],
@@ -90,7 +90,7 @@ mod tests {
             source: TrackSource::Local {
                 path: PathBuf::from(format!("/tmp/{id}.mp3")),
             },
-        }
+        })
     }
 
     #[test]

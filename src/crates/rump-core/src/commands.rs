@@ -1,72 +1,109 @@
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use crate::engine::Engine;
 use crate::error::{Result, RumpError};
 use crate::model::{
-    EQUALIZER_BAND_COUNT, PlaybackStatus, PlayerSnapshot, RepeatMode, SearchResponse, Track,
-    TrackSource,
+    EQUALIZER_BAND_COUNT, HistoryEntry, PlaybackStatus, PlayerSnapshot, QueueSnapshot, RepeatMode,
+    SearchResponse, Track, TrackSource,
 };
 use crate::providers::yandex::auth::{TOKEN_ENV_VARS, TokenSource};
 use crate::util::encode_path_segment;
 
-/// Execute one IPC/CLI action against the engine and return its JSON payload.
-pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<Value> {
+/// Typed dispatch payload. Big values (queue, history, search results) are serialized
+/// directly from their structured form instead of materializing an intermediate JSON tree.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum DispatchReply {
+    Value(Value),
+    State(PlayerSnapshot),
+    Queue(QueueSnapshot),
+    History(Vec<HistoryEntry>),
+    Search(SearchResponse),
+    Tracks(Vec<Track>),
+    PlayWithQueue {
+        count: usize,
+        state: PlayerSnapshot,
+        queue: QueueSnapshot,
+    },
+    TracksWithQueue {
+        state: PlayerSnapshot,
+        queue: QueueSnapshot,
+    },
+    AppendWithQueue {
+        added: usize,
+        state: PlayerSnapshot,
+        queue: QueueSnapshot,
+    },
+}
+
+impl DispatchReply {
+    pub fn into_value(self) -> Result<Value> {
+        serde_json::to_value(self).map_err(RumpError::from)
+    }
+}
+
+/// Execute one IPC/CLI action against the engine and return its payload.
+pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<DispatchReply> {
     let params = Params::new(params);
     match action {
-        "ping" => Ok(json!({ "pong": true, "version": env!("CARGO_PKG_VERSION") })),
-        "state" | "status" => to_json(&engine.snapshot()),
-        "queue" => to_json(&engine.queue_snapshot()),
+        "ping" => Ok(Reply::Value(
+            json!({ "pong": true, "version": env!("CARGO_PKG_VERSION") }),
+        )),
+        "state" | "status" => Ok(Reply::State(engine.snapshot())),
+        "queue" => Ok(Reply::Queue(engine.queue_snapshot())),
         "viz" => to_json(&engine.viz_snapshot()),
-        "history" => to_json(&engine.history_entries()),
+        "history" => Ok(Reply::History(engine.history_entries())),
         "clear_history" => {
             engine.clear_history().await?;
-            Ok(json!({ "history": [] }))
+            Ok(Reply::Value(json!({ "history": [] })))
         }
 
         "play" => {
             if let Some(paths) = params.optional_paths()? {
                 let tracks = engine.play_paths(&paths, true).await?;
-                Ok(json!({
-                    "count": tracks.len(),
-                    "state": engine.snapshot(),
-                    "queue": engine.queue_snapshot(),
-                }))
+                Ok(Reply::PlayWithQueue {
+                    count: tracks.len(),
+                    state: engine.snapshot(),
+                    queue: engine.queue_snapshot(),
+                })
             } else {
                 engine.play().await?;
-                to_json(&engine.snapshot())
+                Ok(Reply::State(engine.snapshot()))
             }
         }
         "play_paths" => {
             let paths = params.required_paths()?;
             let play = params.bool("play", true);
             let tracks = engine.play_paths(&paths, play).await?;
-            Ok(json!({
-                "count": tracks.len(),
-                "state": engine.snapshot(),
-                "queue": engine.queue_snapshot(),
-            }))
+            Ok(Reply::PlayWithQueue {
+                count: tracks.len(),
+                state: engine.snapshot(),
+                queue: engine.queue_snapshot(),
+            })
         }
         "pause" => {
             engine.pause().await?;
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "toggle" | "playpause" | "play_pause" => {
             engine.toggle().await?;
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "stop" => {
             engine.stop().await?;
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "next" => {
             engine.next().await?;
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "prev" | "previous" => {
             engine.previous().await?;
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "seek" => {
             let ms = params
@@ -75,7 +112,7 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
                 .or_else(|| params.u64("position"))
                 .ok_or_else(|| RumpError::Invalid("missing numeric parameter 'ms'".into()))?;
             engine.seek(ms).await?;
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "volume" => {
             let value = params
@@ -93,7 +130,7 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
             };
             let volume = volume.clamp(0, 100) as u8;
             engine.set_volume(volume)?;
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "repeat" => {
             let mode = params
@@ -107,7 +144,7 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
                     .ok_or_else(|| RumpError::Invalid(format!("unknown repeat mode '{mode}'")))?
             };
             engine.set_repeat(mode)?;
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "equalizer" | "eq" => {
             let mut next = engine.equalizer();
@@ -154,31 +191,30 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
                 .unwrap_or_default();
             let start = params.u64("start").map(|v| v as usize);
             let source = params.str("source").map(String::from);
-            if params.bool("replace_queue", true) {
-                engine.play_tracks(tracks, start, source).await?;
-            } else {
-                engine.play_tracks_transient(tracks, start, source).await?;
-            }
-            Ok(json!({
-                "state": engine.snapshot(),
-                "queue": engine.queue_snapshot(),
-            }))
+            apply_play_tracks(
+                engine,
+                tracks,
+                start,
+                source,
+                params.bool("replace_queue", true),
+            )
+            .await
         }
         "queue_play" => {
             let index = params.required_index("index")?;
             engine.queue_play(index).await?;
-            Ok(json!({
-                "state": engine.snapshot(),
-                "queue": engine.queue_snapshot(),
-            }))
+            Ok(Reply::TracksWithQueue {
+                state: engine.snapshot(),
+                queue: engine.queue_snapshot(),
+            })
         }
         "queue_remove" => {
             let index = params.required_index("index")?;
             engine.queue_remove(index).await?;
-            Ok(json!({
-                "state": engine.snapshot(),
-                "queue": engine.queue_snapshot(),
-            }))
+            Ok(Reply::TracksWithQueue {
+                state: engine.snapshot(),
+                queue: engine.queue_snapshot(),
+            })
         }
         "queue_append" | "append_tracks" => {
             let tracks: Vec<Track> = params
@@ -188,12 +224,7 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
                 .transpose()
                 .map_err(|e| RumpError::Invalid(format!("invalid tracks: {e}")))?
                 .unwrap_or_default();
-            let added = engine.queue_append(tracks).await?;
-            Ok(json!({
-                "added": added,
-                "state": engine.snapshot(),
-                "queue": engine.queue_snapshot(),
-            }))
+            apply_queue_append(engine, tracks).await
         }
 
         "search" => {
@@ -204,7 +235,7 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
                 .unwrap_or("");
             let limit = params.u64("limit").map(|v| v as usize);
             let response: SearchResponse = engine.search(query, limit).await?;
-            to_json(&response)
+            Ok(Reply::Search(response))
         }
         "liked" | "myloved" | "my_loved" => {
             if params.bool("autoplay", true) {
@@ -212,7 +243,7 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
             } else {
                 engine.load_liked().await?;
             }
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "mywave" | "my_wave" | "setMywave" => {
             if params.bool("autoplay", true) {
@@ -220,7 +251,7 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
             } else {
                 engine.load_mywave().await?;
             }
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "wave" | "wave_by_track" | "wave_by_song" => {
             let track_id = params
@@ -232,7 +263,7 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
             } else {
                 engine.load_wave_by_track(&track_id).await?;
             }
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "radio" | "setRotor" | "station" => {
             let station_id = params
@@ -241,7 +272,7 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
                 .or_else(|| params.id_str("station"))
                 .ok_or_else(|| RumpError::Invalid("missing parameter 'id'".into()))?;
             engine.radio(&station_id).await?;
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "artist" | "setArtist" => {
             let artist_id = params
@@ -253,7 +284,7 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
             } else {
                 engine.artist_transient(&artist_id).await?;
             }
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "album" | "setAlbum" => {
             let album_id = params
@@ -265,7 +296,7 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
             } else {
                 engine.album_transient(&album_id).await?;
             }
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "artist_albums" | "artistAlbums" => {
             let artist_id = params
@@ -279,7 +310,7 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
                 .id_str("id")
                 .or_else(|| params.id_str("album_id"))
                 .ok_or_else(|| RumpError::Invalid("missing parameter 'id'".into()))?;
-            to_json(&engine.album_tracks(&album_id).await?)
+            Ok(Reply::Tracks(engine.album_tracks(&album_id).await?))
         }
         "playlist" | "setPlaylist" => {
             let uid = params
@@ -294,7 +325,7 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
             } else {
                 engine.load_playlist(&uid, &kind).await?;
             }
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "playlists" | "user_playlists" => to_json(&engine.user_playlists().await?),
         "playlist_add_track" | "add_to_playlist" => {
@@ -306,7 +337,7 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
                 .ok_or_else(|| RumpError::Invalid("missing parameter 'kind'".into()))?;
             let track = params.track("track")?;
             engine.add_track_to_playlist(&uid, &kind, &track).await?;
-            Ok(json!({ "added": true }))
+            Ok(Reply::Value(json!({ "added": true })))
         }
         "playlist_create" | "create_playlist" => {
             let title = params
@@ -324,15 +355,15 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
 
         "like" | "setLike" => {
             engine.like_current().await?;
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "dislike" | "setDislike" => {
             engine.dislike_current().await?;
-            to_json(&engine.snapshot())
+            Ok(Reply::State(engine.snapshot()))
         }
         "lyrics" | "lyric" => {
             let lyrics = engine.lyrics_current().await?;
-            Ok(json!({ "lyrics": lyrics }))
+            Ok(Reply::Value(json!({ "lyrics": lyrics })))
         }
 
         "auth_set" => {
@@ -340,7 +371,7 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
                 .str("token")
                 .ok_or_else(|| RumpError::Invalid("missing parameter 'token'".into()))?;
             let source = engine.set_token(token).await?;
-            Ok(auth_status_json(engine, Some(source))?)
+            Ok(Reply::Value(auth_status_json(engine, Some(source))?))
         }
         "auth_clear" => {
             let removed = engine.clear_token().await?;
@@ -349,25 +380,134 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<V
             if let Value::Object(map) = &mut value {
                 map.insert("removed".into(), Value::Bool(removed));
             }
-            Ok(value)
+            Ok(Reply::Value(value))
         }
-        "auth_status" => auth_status_json(engine, None),
+        "auth_status" => Ok(Reply::Value(auth_status_json(engine, None)?)),
         "auth_login_start" | "auth_login" => {
             engine.start_browser_login().await?;
-            auth_login_status_json(engine)
+            Ok(Reply::Value(auth_login_status_json(engine)?))
         }
-        "auth_login_status" => auth_login_status_json(engine),
+        "auth_login_status" => Ok(Reply::Value(auth_login_status_json(engine)?)),
         "auth_login_cancel" => {
             let cancelled = engine.cancel_browser_login();
             let mut value = auth_login_status_json(engine)?;
             if let Value::Object(map) = &mut value {
                 map.insert("cancelled".into(), Value::Bool(cancelled));
             }
-            Ok(value)
+            Ok(Reply::Value(value))
         }
 
         other => Err(RumpError::Invalid(format!("unknown action '{other}'"))),
     }
+}
+
+type Reply = DispatchReply;
+
+async fn apply_play_tracks(
+    engine: &Engine,
+    tracks: Vec<Track>,
+    start: Option<usize>,
+    source: Option<String>,
+    replace_queue: bool,
+) -> Result<DispatchReply> {
+    if replace_queue {
+        engine.play_tracks(tracks, start, source).await?;
+    } else {
+        engine.play_tracks_transient(tracks, start, source).await?;
+    }
+    Ok(Reply::TracksWithQueue {
+        state: engine.snapshot(),
+        queue: engine.queue_snapshot(),
+    })
+}
+
+async fn apply_queue_append(engine: &Engine, tracks: Vec<Track>) -> Result<DispatchReply> {
+    let added = engine.queue_append(tracks).await?;
+    Ok(Reply::AppendWithQueue {
+        added,
+        state: engine.snapshot(),
+        queue: engine.queue_snapshot(),
+    })
+}
+
+/// IPC entry point that parses large track arrays directly from the raw request JSON,
+/// avoiding the heavy intermediate `serde_json::Value` tree.
+pub async fn dispatch_raw(
+    engine: &Engine,
+    action: &str,
+    params: Option<&RawValue>,
+) -> Result<DispatchReply> {
+    match action {
+        "play_tracks" => {
+            let raw: PlayTracksParams = parse_raw_params(params)?;
+            apply_play_tracks(
+                engine,
+                raw.tracks,
+                raw.start.as_ref().and_then(NumOrStr::as_usize),
+                raw.source,
+                raw.replace_queue.unwrap_or(true),
+            )
+            .await
+        }
+        "queue_append" | "append_tracks" => {
+            let raw: QueueAppendParams = parse_raw_params(params)?;
+            apply_queue_append(engine, raw.tracks).await
+        }
+        _ => {
+            let params: Value = match params {
+                Some(raw) => serde_json::from_str(raw.get()).map_err(|err| {
+                    RumpError::Invalid(format!("invalid request parameters: {err}"))
+                })?,
+                None => Value::Null,
+            };
+            dispatch(engine, action, &params).await
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NumOrStr {
+    U64(u64),
+    I64(i64),
+    F64(f64),
+    Str(String),
+}
+
+impl NumOrStr {
+    fn as_usize(&self) -> Option<usize> {
+        match self {
+            Self::U64(v) => Some(*v as usize),
+            Self::I64(v) => (*v >= 0).then_some(*v as usize),
+            Self::F64(v) => Some(v.max(0.0).round() as usize),
+            Self::Str(text) => text.trim().parse::<usize>().ok(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PlayTracksParams {
+    #[serde(default)]
+    tracks: Vec<Track>,
+    #[serde(default)]
+    start: Option<NumOrStr>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    replace_queue: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct QueueAppendParams {
+    #[serde(default)]
+    tracks: Vec<Track>,
+}
+
+fn parse_raw_params<T: for<'de> Deserialize<'de>>(params: Option<&RawValue>) -> Result<T> {
+    let text = params.map(RawValue::get).unwrap_or("null");
+    let text = if text.trim() == "null" { "{}" } else { text };
+    serde_json::from_str(text)
+        .map_err(|err| RumpError::Invalid(format!("invalid parameters: {err}")))
 }
 
 /// Build the HTTP API view of the current snapshot (yaamp-compatible fields added).
@@ -436,8 +576,10 @@ fn auth_login_status_json(engine: &Engine) -> Result<Value> {
     Ok(value)
 }
 
-fn to_json<T: serde::Serialize>(value: &T) -> Result<Value> {
-    serde_json::to_value(value).map_err(RumpError::from)
+fn to_json<T: serde::Serialize>(value: &T) -> Result<DispatchReply> {
+    serde_json::to_value(value)
+        .map(DispatchReply::Value)
+        .map_err(RumpError::from)
 }
 
 struct Params<'a>(Option<&'a Map<String, Value>>);

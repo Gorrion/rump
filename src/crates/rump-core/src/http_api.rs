@@ -417,18 +417,25 @@ async fn h_history(State(engine): State<Arc<Engine>>) -> Json<Value> {
     Json(json!(engine.history_entries()))
 }
 
-async fn h_action(State(engine): State<Arc<Engine>>, Json(body): Json<Value>) -> ApiResponse {
+async fn h_action(State(engine): State<Arc<Engine>>, Json(mut body): Json<Value>) -> ApiResponse {
     let action = body
         .get("action")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let Some(action) = action else {
         return fail(StatusCode::BAD_REQUEST, "Missing 'action' field");
     };
-    let params = body.get("params").cloned().unwrap_or(Value::Null);
-    match dispatch(&engine, action, &params).await {
-        Ok(data) => ok(None, json!({ "result": data })),
+    let params = body
+        .as_object_mut()
+        .and_then(|map| map.remove("params"))
+        .unwrap_or(Value::Null);
+    match dispatch(&engine, &action, &params).await {
+        Ok(data) => match data.into_value() {
+            Ok(result) => ok(None, json!({ "result": result })),
+            Err(err) => fail(StatusCode::BAD_REQUEST, err.to_string()),
+        },
         Err(err) => fail(StatusCode::BAD_REQUEST, err.to_string()),
     }
 }

@@ -24,6 +24,7 @@ pub struct FileDecoder {
     sample_rate: u32,
     channels: usize,
     duration_ms: u64,
+    sample_buf: Option<SampleBuffer<f32>>,
 }
 
 impl FileDecoder {
@@ -86,6 +87,7 @@ impl FileDecoder {
             sample_rate,
             channels,
             duration_ms,
+            sample_buf: None,
         })
     }
 
@@ -145,7 +147,16 @@ impl FileDecoder {
                     if channel_count > 0 {
                         self.channels = channel_count;
                     }
-                    let mut sample_buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+                    let needed = decoded.capacity() as usize * channel_count.max(1);
+                    let needs_new = self
+                        .sample_buf
+                        .as_ref()
+                        .is_none_or(|buf| buf.capacity() < needed);
+                    if needs_new {
+                        self.sample_buf =
+                            Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+                    }
+                    let sample_buf = self.sample_buf.as_mut().expect("sample buffer");
                     sample_buf.copy_interleaved_ref(decoded);
                     out.clear();
                     out.extend_from_slice(sample_buf.samples());

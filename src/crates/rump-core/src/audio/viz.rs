@@ -28,6 +28,16 @@ impl VizTap {
         *self.lock() = frame;
     }
 
+    /// Copy a freshly computed frame into the shared slot, reusing its buffers.
+    pub fn update(&self, bands: &[f32], waveform: &[f32], peak: f32) {
+        let mut frame = self.lock();
+        frame.bands.clear();
+        frame.bands.extend_from_slice(bands);
+        frame.waveform.clear();
+        frame.waveform.extend_from_slice(waveform);
+        frame.peak = peak;
+    }
+
     pub fn reset(&self) {
         *self.lock() = VizFrame::default();
     }
@@ -67,6 +77,8 @@ pub struct Analyzer {
     since_fft: usize,
     smoothed: Vec<f32>,
     scratch: Vec<Complex<f32>>,
+    bands_buf: Vec<f32>,
+    waveform_buf: Vec<f32>,
     sample_rate: u32,
     band_edges: Vec<(usize, usize)>,
 }
@@ -96,6 +108,8 @@ impl Analyzer {
             since_fft: 0,
             smoothed: vec![0.0; VIZ_BANDS],
             scratch: vec![Complex::new(0.0, 0.0); FFT_SIZE],
+            bands_buf: vec![0.0; VIZ_BANDS],
+            waveform_buf: vec![0.0; VIZ_WAVEFORM_POINTS],
             sample_rate: 0,
             band_edges: vec![(0, 1); VIZ_BANDS],
         }
@@ -166,7 +180,6 @@ impl Analyzer {
         let half = FFT_SIZE / 2;
         let scale = 1.0 / ((half as f32) * self.coherent_gain);
 
-        let mut bands = vec![0.0_f32; VIZ_BANDS];
         for (band_index, &(start, end)) in self.band_edges.iter().enumerate() {
             let start = start.min(half.saturating_sub(1));
             let end = end.clamp(start + 1, half);
@@ -184,26 +197,21 @@ impl Analyzer {
                 prev * 0.72 + linear * 0.28
             };
             self.smoothed[band_index] = next;
-            bands[band_index] = next;
+            self.bands_buf[band_index] = next;
         }
 
-        let mut waveform = Vec::with_capacity(VIZ_WAVEFORM_POINTS);
         let samples_per_point = WAVEFORM_SOURCE_SAMPLES / VIZ_WAVEFORM_POINTS;
-        for point in 0..VIZ_WAVEFORM_POINTS {
+        for (point, slot) in self.waveform_buf.iter_mut().enumerate() {
             let mut sum = 0.0_f32;
             for j in 0..samples_per_point {
                 let age = WAVEFORM_SOURCE_SAMPLES - (point * samples_per_point + j) - 1;
                 let idx = (self.write_pos + FFT_SIZE - 1 - age) % FFT_SIZE;
                 sum += self.ring[idx];
             }
-            waveform.push((sum / samples_per_point as f32).clamp(-1.0, 1.0));
+            *slot = (sum / samples_per_point as f32).clamp(-1.0, 1.0);
         }
 
-        tap.set(VizFrame {
-            bands,
-            waveform,
-            peak: peak.clamp(0.0, 1.0),
-        });
+        tap.update(&self.bands_buf, &self.waveform_buf, peak.clamp(0.0, 1.0));
     }
 }
 
