@@ -1554,6 +1554,11 @@ impl RumpApp {
         } else {
             None
         };
+        let upcoming = if parsed.timed {
+            upcoming_lyric_line(&parsed.lines, position_ms)
+        } else {
+            None
+        };
         let scroll_to_active = active.is_some() && active != self.lyrics_window_active;
         egui::ScrollArea::vertical()
             .id_salt("lyrics_window_scroll")
@@ -1565,6 +1570,9 @@ impl RumpApp {
                         ui.spacing_mut().item_spacing = egui::vec2(0.0, 3.0);
                         for (index, line) in parsed.lines.iter().enumerate() {
                             let is_active = Some(index) == active;
+                            let underline = upcoming
+                                .filter(|(upcoming_index, _)| *upcoming_index == index)
+                                .map(|(_, remaining)| remaining);
                             let row = egui::Frame::new()
                                 .fill(if is_active {
                                     ACCENT
@@ -1581,16 +1589,27 @@ impl RumpApp {
                                     } else {
                                         TEXT_COLOR
                                     };
-                                    ui.vertical_centered(|ui| {
-                                        let mut job = egui::text::LayoutJob::simple(
-                                            line.text.clone(),
-                                            egui::FontId::proportional(size),
-                                            color,
-                                            ui.available_width(),
+                                    let label_rect = ui
+                                        .vertical_centered(|ui| {
+                                            let mut job = egui::text::LayoutJob::simple(
+                                                line.text.clone(),
+                                                egui::FontId::proportional(size),
+                                                color,
+                                                ui.available_width(),
+                                            );
+                                            job.halign = egui::Align::Center;
+                                            ui.add(egui::Label::new(job).selectable(true)).rect
+                                        })
+                                        .inner;
+                                    if let Some(remaining) = underline {
+                                        paint_lyric_underline(
+                                            ui.painter(),
+                                            label_rect.left(),
+                                            label_rect.bottom(),
+                                            label_rect.width(),
+                                            remaining,
                                         );
-                                        job.halign = egui::Align::Center;
-                                        ui.add(egui::Label::new(job).selectable(true));
-                                    });
+                                    }
                                 });
                             if is_active && scroll_to_active {
                                 ui.scroll_to_rect(row.response.rect, Some(egui::Align::Center));
@@ -3468,6 +3487,42 @@ fn lyric_line_index(lines: &[LyricLine], position_ms: u64) -> Option<usize> {
     Some(next.saturating_sub(1))
 }
 
+/// Returns the line that is about to become current and how much of its
+/// waiting interval is still left (1.0 at the start, 0.0 when it starts).
+fn upcoming_lyric_line(lines: &[LyricLine], position_ms: u64) -> Option<(usize, f32)> {
+    let first = lines.first()?;
+    if position_ms < first.time_ms {
+        let remaining = (first.time_ms - position_ms) as f32 / first.time_ms.max(1) as f32;
+        return Some((0, remaining.clamp(0.0, 1.0)));
+    }
+    let current = lyric_line_index(lines, position_ms)?;
+    let next_index = current + 1;
+    let next = lines.get(next_index)?;
+    let start = lines[current].time_ms;
+    let span = next.time_ms.saturating_sub(start).max(1);
+    let remaining = next.time_ms.saturating_sub(position_ms) as f32 / span as f32;
+    Some((next_index, remaining.clamp(0.0, 1.0)))
+}
+
+fn paint_lyric_underline(
+    painter: &egui::Painter,
+    left: f32,
+    bottom: f32,
+    full_width: f32,
+    remaining: f32,
+) {
+    let width = full_width * remaining.clamp(0.0, 1.0);
+    if width <= 0.5 {
+        return;
+    }
+    let thickness = 2.0_f32;
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(left, bottom + 2.0),
+        egui::vec2(width, thickness),
+    );
+    painter.rect_filled(rect, thickness / 2.0, LCD_GREEN);
+}
+
 /// Offset that keeps the followed queue row visible with the smallest scroll
 /// step, or `None` when the row is already fully inside the viewport.
 fn queue_follow_scroll_offset(
@@ -3682,6 +3737,7 @@ fn paint_timed_lyrics(
     });
     let current_text = &parsed.lines[index].text;
     let next_line = parsed.lines.get(index + 1);
+    let upcoming = upcoming_lyric_line(&parsed.lines, position_ms);
     let row_gap = 3.0_f32;
     let bounds = inner.shrink2(egui::vec2(LYRICS_PANEL_MARGIN, LYRICS_PANEL_MARGIN));
     let padding = LYRICS_PANEL_PADDING;
@@ -3764,6 +3820,7 @@ fn paint_timed_lyrics(
         egui::pos2(content_rect.right() - LYRICS_ACTION_WIDTH, content_rect.bottom()),
     );
     let text_clip = painter.with_clip_rect(inner.intersect(text_rect));
+    let underline_clip = painter.with_clip_rect(inner.intersect(panel));
     let center_x = text_rect.center().x;
     let top_y = text_rect.top();
     if let Some((progress, prev_galley, prev_font)) = animated {
@@ -3793,13 +3850,25 @@ fn paint_timed_lyrics(
             let next_anim_color = lyric_color((155.0 * progress).round() as u8);
             let entering = layout_line(&next_line.text, next_font, next_anim_color);
             let entering_y = incoming_y + current_size.y + row_gap;
+            let entering_x = center_x - next_size.x / 2.0;
             paint_lyric_galley(
                 &text_clip,
-                egui::pos2(center_x - next_size.x / 2.0, entering_y),
+                egui::pos2(entering_x, entering_y),
                 &entering,
                 next_anim_color,
                 next_font,
             );
+            if let Some((upcoming_index, remaining)) = upcoming
+                && upcoming_index == index + 1
+            {
+                paint_lyric_underline(
+                    &underline_clip,
+                    entering_x,
+                    entering_y + next_size.y,
+                    next_size.x,
+                    remaining,
+                );
+            }
         }
         return Some(panel);
     }
@@ -3811,17 +3880,40 @@ fn paint_timed_lyrics(
         current_color,
         current_font,
     );
-    if let Some(next_galley) = next_galley
+    if let Some((upcoming_index, remaining)) = upcoming
+        && upcoming_index == index
+    {
+        paint_lyric_underline(
+            &underline_clip,
+            current_x,
+            top_y + current_size.y,
+            current_size.x,
+            remaining,
+        );
+    }
+    if let (Some(next_galley), Some(next_font), Some(next_size)) = (next_galley, next_font, next_size)
         && top_y + current_size.y + row_gap < text_rect.bottom()
     {
-        let next_x = center_x - next_size.map_or(0.0, |size| size.x) / 2.0;
+        let next_y = top_y + current_size.y + row_gap;
+        let next_x = center_x - next_size.x / 2.0;
         paint_lyric_galley(
             &text_clip,
-            egui::pos2(next_x, top_y + current_size.y + row_gap),
+            egui::pos2(next_x, next_y),
             &next_galley,
             next_color,
-            next_font.unwrap_or(current_font),
+            next_font,
         );
+        if let Some((upcoming_index, remaining)) = upcoming
+            && upcoming_index == index + 1
+        {
+            paint_lyric_underline(
+                &underline_clip,
+                next_x,
+                next_y + next_size.y,
+                next_size.x,
+                remaining,
+            );
+        }
     }
     Some(panel)
 }
@@ -4737,6 +4829,20 @@ mod tests {
         assert_eq!(lyric_line_index(&lines, 9_000), Some(2));
         assert_eq!(lyric_line_index(&lines, 60_000), Some(2));
         assert_eq!(lyric_line_index(&[], 1_000), None);
+    }
+
+    #[test]
+    fn underlines_only_the_upcoming_lyric_line() {
+        let lines = parse_lyrics("[00:01.00]One\n[00:05.50]Two\n[00:09.00]Three").lines;
+        assert_eq!(upcoming_lyric_line(&lines, 0).map(|(i, _)| i), Some(0));
+        assert!((upcoming_lyric_line(&lines, 500).unwrap().1 - 0.5).abs() < 0.01);
+        assert_eq!(upcoming_lyric_line(&lines, 1_000).map(|(i, _)| i), Some(1));
+        assert!((upcoming_lyric_line(&lines, 3_250).unwrap().1 - 0.5).abs() < 0.01);
+        assert_eq!(upcoming_lyric_line(&lines, 5_500).map(|(i, _)| i), Some(2));
+        assert!(upcoming_lyric_line(&lines, 8_999).unwrap().1 < 0.01);
+        assert_eq!(upcoming_lyric_line(&lines, 9_000), None);
+        assert_eq!(upcoming_lyric_line(&lines, 60_000), None);
+        assert_eq!(upcoming_lyric_line(&[], 0), None);
     }
 
     #[test]
