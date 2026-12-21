@@ -35,7 +35,13 @@ const VIZ_HEIGHT_WITH_EQ: f32 = 64.0;
 const PLAYLIST_GAP: f32 = 6.0;
 const WINDOW_SIZE_DEBOUNCE: Duration = Duration::from_millis(400);
 const EQ_SEND_INTERVAL: Duration = Duration::from_millis(80);
-const QUEUE_ROW_HEIGHT: f32 = 21.0;
+const QUEUE_ROW_HEIGHT: f32 = 18.0;
+const HISTORY_ROW_HEIGHT: f32 = 20.0;
+const TREE_ROW_HEIGHT: f32 = 17.0;
+/// Height and font multiplier for the currently playing row.
+const CURRENT_ROW_SCALE: f32 = 1.2;
+const ROW_FONT_SIZE: f32 = 10.5;
+const CURRENT_ROW_FONT_SIZE: f32 = ROW_FONT_SIZE * CURRENT_ROW_SCALE;
 const SETTINGS_SIDEBAR_WIDTH: f32 = 136.0;
 const SETTINGS_LANGUAGE_MATCH: &str = "Language Interface interface language locale translation";
 const SETTINGS_YANDEX_MATCH: &str =
@@ -112,6 +118,7 @@ enum SearchAction {
     Toggle(SearchNodeKey),
     PlayArtist(String),
     PlayAlbum(String),
+    SelectAlbum(String),
     PlayTracks {
         tracks: Vec<Track>,
         start: usize,
@@ -313,6 +320,7 @@ pub struct RumpApp {
     album_tracks: HashMap<String, LoadState<Vec<Track>>>,
     search_loads: Vec<PendingSearchLoad>,
     search_generation: u64,
+    pending_album_select: Option<String>,
 
     playlists: Vec<PlaylistSummary>,
     playlists_rx: Option<Receiver<Reply>>,
@@ -413,6 +421,7 @@ impl RumpApp {
             album_tracks: HashMap::new(),
             search_loads: Vec::new(),
             search_generation: 0,
+            pending_album_select: None,
             playlists: Vec::new(),
             playlists_rx: None,
             playlists_loaded: false,
@@ -1161,6 +1170,7 @@ impl RumpApp {
         self.artist_albums.clear();
         self.album_tracks.clear();
         self.search_loads.clear();
+        self.pending_album_select = None;
         self.selection.clear();
     }
 
@@ -1203,7 +1213,20 @@ impl RumpApp {
                                 },
                                 Err(err) => LoadState::Failed(err),
                             };
-                            self.album_tracks.insert(id, state);
+                            self.album_tracks.insert(id.clone(), state);
+                            if self.pending_album_select.as_deref() == Some(id.as_str()) {
+                                if let Some(LoadState::Loaded(tracks)) =
+                                    self.album_tracks.get(&id)
+                                {
+                                    let len = tracks.len();
+                                    self.selection.select_positions(
+                                        &SelectionScope::AlbumTracks(id),
+                                        0,
+                                        0..len,
+                                    );
+                                }
+                                self.pending_album_select = None;
+                            }
                         }
                     }
                 }
@@ -1215,7 +1238,10 @@ impl RumpApp {
                             self.artist_albums.insert(id, LoadState::Failed(message));
                         }
                         PendingLoadKind::AlbumTracks(id) => {
-                            self.album_tracks.insert(id, LoadState::Failed(message));
+                            self.album_tracks.insert(id.clone(), LoadState::Failed(message));
+                            if self.pending_album_select.as_deref() == Some(id.as_str()) {
+                                self.pending_album_select = None;
+                            }
                         }
                     }
                 }
@@ -1288,6 +1314,22 @@ impl RumpApp {
                     "album",
                     json!({ "id": id, "replace_queue": false }),
                 );
+            }
+            SearchAction::SelectAlbum(id) => {
+                self.search_tree_expanded
+                    .insert(SearchNodeKey::Album(id.clone()));
+                self.request_album_tracks(&id);
+                if let Some(LoadState::Loaded(tracks)) = self.album_tracks.get(&id) {
+                    let len = tracks.len();
+                    self.selection.select_positions(
+                        &SelectionScope::AlbumTracks(id),
+                        0,
+                        0..len,
+                    );
+                    self.pending_album_select = None;
+                } else {
+                    self.pending_album_select = Some(id);
+                }
             }
             SearchAction::PlayTracks {
                 tracks,
@@ -2331,15 +2373,10 @@ impl RumpApp {
                             .iter()
                             .filter(|track| track_matches_service(track, service))
                             .count();
-                        let history_len = self
-                            .history
-                            .iter()
-                            .filter(|entry| track_matches_service(&entry.track, service))
-                            .count();
                         let tabs = [
                             (Tab::Queue, format!("Queue ({queue_len})")),
                             (Tab::Search, "Search".to_string()),
-                            (Tab::History, format!("History ({history_len})")),
+                            (Tab::History, "History".to_string()),
                         ];
                         for (tab, label) in tabs {
                             if ui
@@ -2351,6 +2388,7 @@ impl RumpApp {
                                 .clicked()
                             {
                                 self.tab = tab;
+                                self.pending_album_select = None;
                                 self.selection.clear();
                             }
                         }
@@ -2686,85 +2724,107 @@ impl RumpApp {
             self.queue_follow_track = current_track_id;
             let len = entries.len();
             let row_step = QUEUE_ROW_HEIGHT + ui.spacing().item_spacing.y;
+            let current_row_height = QUEUE_ROW_HEIGHT * CURRENT_ROW_SCALE;
             let mut scroll = egui::ScrollArea::vertical()
                 .max_height(ui.available_height())
                 .auto_shrink([false, false]);
             if let Some(offset) = self.queue_scroll_target.take() {
                 scroll = scroll.vertical_scroll_offset(offset);
             }
-            let output = scroll.show_rows(ui, QUEUE_ROW_HEIGHT, len, |ui, range| {
-                let scope = SelectionScope::Queue;
-                let selection = &mut self.selection;
-                for pos in range {
+            let scope = SelectionScope::Queue;
+            let selection = &mut self.selection;
+            let output = show_current_row_list(
+                scroll,
+                ui,
+                len,
+                current_pos,
+                QUEUE_ROW_HEIGHT,
+                current_row_height,
+                |ui, pos, is_current_pos, row_height| {
                     let Some(&(index, track)) = entries.get(pos) else {
-                        continue;
+                        return;
                     };
-                    let is_current = Some(index) == current;
+                    let is_current = is_current_pos;
                     let is_selected = selection.is_selected(&scope, pos);
-                    let text = format!(
-                        "{}. {} - {}",
-                        index + 1,
-                        truncate(&track.artist_line(), 20),
-                        truncate(&track.title, 28)
+                    let font_size = if is_current {
+                        CURRENT_ROW_FONT_SIZE
+                    } else {
+                        ROW_FONT_SIZE
+                    };
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), row_height),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_height(row_height);
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let width = (ui.available_width() - 20.0).max(120.0);
+                            let font = egui::FontId::proportional(font_size);
+                            let text = fit_song_row_text(
+                                ui,
+                                &format!("{}. ", index + 1),
+                                &track.artist_line(),
+                                &track.title,
+                                &font,
+                                (width - 10.0).max(40.0),
+                            );
+                            let rich = if is_current {
+                                egui::RichText::new(&text)
+                                    .size(font_size)
+                                    .color(Color32::TRANSPARENT)
+                            } else if is_selected {
+                                egui::RichText::new(&text)
+                                    .size(font_size)
+                                    .color(ROW_SELECTED_TEXT)
+                            } else {
+                                egui::RichText::new(&text).size(font_size)
+                            };
+                            let text_rich =
+                                rich.atom_grow(true).atom_align(egui::Align2::LEFT_CENTER);
+                            let mut row_button = egui::Button::new(text_rich)
+                                .min_size(egui::vec2(width, row_height))
+                                .selected(is_current || is_selected)
+                                .small()
+                                .truncate();
+                            if is_selected && !is_current {
+                                row_button = row_button.fill(ROW_SELECTION_FILL);
+                            }
+                            let row = ui.add(row_button).on_hover_text(song_tooltip(track));
+                            if is_current && is_selected {
+                                paint_current_selected_fill(ui, &row);
+                            }
+                            if is_current {
+                                paint_bold_button_text(
+                                    ui,
+                                    &row,
+                                    &text,
+                                    ROW_SELECTED_TEXT,
+                                    font_size,
+                                );
+                            }
+                            if song_row_interaction(ui, &row, selection, &scope, pos, |p| {
+                                entries.get(p).map(|(_, track)| (*track).clone())
+                            }) {
+                                send_cmd(&tx, "queue_play", json!({ "index": index }));
+                            }
+                            if ui
+                                .add(
+                                    IconButton::new(Icon::Close, egui::vec2(18.0, 18.0))
+                                        .tooltip("Remove from queue"),
+                                )
+                                .clicked()
+                            {
+                                send_cmd(&tx, "queue_remove", json!({ "index": index }));
+                            }
+                        },
                     );
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        let width = (ui.available_width() - 20.0).max(120.0);
-                        let rich = if is_current {
-                            egui::RichText::new(&text)
-                                .size(10.5)
-                                .color(Color32::TRANSPARENT)
-                        } else if is_selected {
-                            egui::RichText::new(&text)
-                                .size(10.5)
-                                .color(ROW_SELECTED_TEXT)
-                        } else {
-                            egui::RichText::new(&text).size(10.5)
-                        };
-                        let text_rich = rich.atom_grow(true).atom_align(egui::Align2::LEFT_CENTER);
-                        let mut row_button = egui::Button::new(text_rich)
-                            .min_size(egui::vec2(width, 18.0))
-                            .selected(is_current || is_selected)
-                            .small();
-                        if is_selected && !is_current {
-                            row_button = row_button.fill(ROW_SELECTION_FILL);
-                        }
-                        let row = ui.add(row_button);
-                        if is_current && is_selected {
-                            paint_current_selected_fill(ui, &row);
-                        }
-                        if is_current {
-                            paint_bold_button_text(ui, &row, &text, ROW_SELECTED_TEXT);
-                        }
-                        if song_row_interaction(
-                            ui,
-                            &row,
-                            selection,
-                            &scope,
-                            pos,
-                            |p| entries.get(p).map(|(_, track)| (*track).clone()),
-                            ModifierSelect::Standard,
-                        ) {
-                            send_cmd(&tx, "queue_play", json!({ "index": index }));
-                        }
-                        if ui
-                            .add(
-                                IconButton::new(Icon::Close, egui::vec2(18.0, 18.0))
-                                    .tooltip("Remove from queue"),
-                            )
-                            .clicked()
-                        {
-                            send_cmd(&tx, "queue_remove", json!({ "index": index }));
-                        }
-                    });
-                }
-            });
+                },
+            );
             if current_changed
                 && let Some(pos) = current_pos
                 && let Some(target) = queue_follow_scroll_offset(
                     pos,
                     row_step,
-                    QUEUE_ROW_HEIGHT,
+                    current_row_height,
                     output.state.clamped_offset().y,
                     output.inner_rect.height(),
                     output.content_size.y,
@@ -2937,7 +2997,6 @@ impl RumpApp {
                                 &scope,
                                 index,
                                 |p| response.tracks.get(p).cloned(),
-                                ModifierSelect::SameAlbum(&response.tracks),
                             ) {
                                 actions.push(SearchAction::PlayTracks {
                                     tracks: response.tracks.clone(),
@@ -2989,7 +3048,6 @@ impl RumpApp {
                         &scope,
                         index,
                         |p| response.local.get(p).cloned(),
-                        ModifierSelect::SameAlbum(&response.local),
                     ) {
                         actions.push(SearchAction::PlayTracks {
                             tracks: response.local.clone(),
@@ -3093,11 +3151,15 @@ impl RumpApp {
             tree_indent(ui, depth);
             tree_expand_button(ui, &key, expanded, actions);
             tree_icon(ui, Icon::Album, MUTED_COLOR);
-            if tree_label_button(ui, title, false, false)
-                .on_hover_text("Play album")
-                .clicked()
-            {
-                actions.push(SearchAction::PlayAlbum(id.to_string()));
+            let label = tree_label_button(ui, title, false, false)
+                .on_hover_text("Play album (Shift+click selects all songs)");
+            if label.clicked() {
+                let shift = ui.input(|input| input.modifiers.shift);
+                if shift {
+                    actions.push(SearchAction::SelectAlbum(id.to_string()));
+                } else {
+                    actions.push(SearchAction::PlayAlbum(id.to_string()));
+                }
             }
         });
         if !expanded {
@@ -3129,7 +3191,6 @@ impl RumpApp {
                             &scope,
                             index,
                             |p| tracks.get(p).cloned(),
-                            ModifierSelect::AllRows(tracks.len()),
                         ) {
                             actions.push(SearchAction::PlayTracks {
                                 tracks: tracks.clone(),
@@ -3162,71 +3223,104 @@ impl RumpApp {
             }
             let tx = self.command_tx.clone();
             let len = entries.len();
-            egui::ScrollArea::vertical()
+            let current_pos = entries
+                .iter()
+                .position(|entry| is_current_track(current_track, &entry.track));
+            let scope = SelectionScope::History;
+            let selection = &mut self.selection;
+            let scroll = egui::ScrollArea::vertical()
                 .max_height(ui.available_height())
-                .auto_shrink([false, false])
-                .show_rows(ui, 20.0, len, |ui, range| {
-                    let scope = SelectionScope::History;
-                    let selection = &mut self.selection;
-                    for pos in range {
-                        let Some(entry) = entries.get(pos).copied() else {
-                            continue;
-                        };
-                        let is_current = is_current_track(current_track, &entry.track);
-                        let is_selected = selection.is_selected(&scope, pos);
-                        let label = format!(
-                            "{} - {}",
-                            truncate(&entry.track.artist_line(), 20),
-                            truncate(&entry.track.title, 30)
-                        );
-                        let rich = if is_current {
-                            egui::RichText::new(&label)
-                                .size(10.5)
-                                .color(Color32::TRANSPARENT)
-                        } else if is_selected {
-                            egui::RichText::new(&label)
-                                .size(10.5)
-                                .color(ROW_SELECTED_TEXT)
-                        } else {
-                            egui::RichText::new(&label).size(10.5)
-                        };
-                        let mut row_button = egui::Button::new(rich)
-                            .selected(is_current || is_selected)
-                            .small();
-                        if is_selected && !is_current {
-                            row_button = row_button.fill(ROW_SELECTION_FILL);
-                        }
-                        let row = ui.add(row_button);
-                        if is_current && is_selected {
-                            paint_current_selected_fill(ui, &row);
-                        }
-                        if is_current {
-                            paint_bold_button_text(ui, &row, &label, ROW_SELECTED_TEXT);
-                        }
-                        if song_row_interaction(
-                            ui,
-                            &row,
-                            selection,
-                            &scope,
-                            pos,
-                            |p| entries.get(p).map(|entry| entry.track.clone()),
-                            ModifierSelect::Standard,
-                        ) {
-                            let tracks: Vec<Track> =
-                                entries.iter().map(|entry| entry.track.clone()).collect();
-                            send_cmd(
-                                &tx,
-                                "play_tracks",
-                                json!({
-                                    "tracks": tracks,
-                                    "start": pos,
-                                    "source": "history",
-                                    "replace_queue": false
-                                }),
+                .auto_shrink([false, false]);
+            show_current_row_list(
+                scroll,
+                ui,
+                len,
+                current_pos,
+                HISTORY_ROW_HEIGHT,
+                HISTORY_ROW_HEIGHT * CURRENT_ROW_SCALE,
+                |ui, pos, is_current_pos, row_height| {
+                    let Some(entry) = entries.get(pos).copied() else {
+                        return;
+                    };
+                    let is_current =
+                        is_current_pos && is_current_track(current_track, &entry.track);
+                    let is_selected = selection.is_selected(&scope, pos);
+                    let font_size = if is_current {
+                        CURRENT_ROW_FONT_SIZE
+                    } else {
+                        ROW_FONT_SIZE
+                    };
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), row_height),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_height(row_height);
+                            let font = egui::FontId::proportional(font_size);
+                            let label = fit_song_row_text(
+                                ui,
+                                "",
+                                &entry.track.artist_line(),
+                                &entry.track.title,
+                                &font,
+                                (ui.available_width() - 10.0).max(40.0),
                             );
-                        }
-                    }
-                });
+                            let rich = if is_current {
+                                egui::RichText::new(&label)
+                                    .size(font_size)
+                                    .color(Color32::TRANSPARENT)
+                            } else if is_selected {
+                                egui::RichText::new(&label)
+                                    .size(font_size)
+                                    .color(ROW_SELECTED_TEXT)
+                            } else {
+                                egui::RichText::new(&label).size(font_size)
+                            };
+                            let mut row_button = egui::Button::new(rich)
+                                .selected(is_current || is_selected)
+                                .small()
+                                .truncate()
+                                .min_size(egui::vec2(0.0, row_height));
+                            if is_selected && !is_current {
+                                row_button = row_button.fill(ROW_SELECTION_FILL);
+                            }
+                            let row = ui.add(row_button).on_hover_text(song_tooltip(&entry.track));
+                            if is_current && is_selected {
+                                paint_current_selected_fill(ui, &row);
+                            }
+                            if is_current {
+                                paint_bold_button_text(
+                                    ui,
+                                    &row,
+                                    &label,
+                                    ROW_SELECTED_TEXT,
+                                    font_size,
+                                );
+                            }
+                            if song_row_interaction(
+                                ui,
+                                &row,
+                                selection,
+                                &scope,
+                                pos,
+                                |p| entries.get(p).map(|entry| entry.track.clone()),
+                            ) {
+                                let tracks: Vec<Track> =
+                                    entries.iter().map(|entry| entry.track.clone()).collect();
+                                send_cmd(
+                                    &tx,
+                                    "play_tracks",
+                                    json!({
+                                        "tracks": tracks,
+                                        "start": pos,
+                                        "source": "history",
+                                        "replace_queue": false
+                                    }),
+                                );
+                            }
+                        },
+                    );
+                },
+            );
         }
     }
 
@@ -3521,6 +3615,68 @@ fn paint_lyric_underline(
         egui::vec2(width, thickness),
     );
     painter.rect_filled(rect, thickness / 2.0, LCD_GREEN);
+}
+
+/// Virtualized vertical list where the currently playing row may be taller
+/// than the rest, keeping row geometry consistent with scroll extents.
+fn show_current_row_list(
+    scroll: egui::ScrollArea,
+    ui: &mut egui::Ui,
+    len: usize,
+    current: Option<usize>,
+    row_height: f32,
+    current_row_height: f32,
+    mut add_row: impl FnMut(&mut egui::Ui, usize, bool, f32),
+) -> egui::scroll_area::ScrollAreaOutput<()> {
+    let spacing = ui.spacing().item_spacing.y;
+    let step = row_height + spacing;
+    let extra = (current_row_height - row_height).max(0.0);
+    let current = current.filter(|pos| *pos < len);
+    let content_height =
+        (step * len as f32 - spacing + if current.is_some() { extra } else { 0.0 }).max(0.0);
+    scroll.show_viewport(ui, |ui, viewport| {
+        ui.set_height(content_height);
+        let top = ui.max_rect().top();
+        let row_at = |y: f32| -> usize {
+            let y = y.max(0.0);
+            if let Some(c) = current {
+                let current_top = c as f32 * step;
+                if y >= current_top + extra {
+                    return c + ((y - current_top - extra) / step).floor() as usize;
+                }
+            }
+            (y / step).floor() as usize
+        };
+        let row_top = |pos: usize| -> f32 {
+            pos as f32 * step
+                + if current.is_some_and(|c| pos > c) {
+                    extra
+                } else {
+                    0.0
+                }
+        };
+        let min_row = row_at(viewport.min.y).min(len);
+        let max_row = row_at(viewport.max.y).saturating_add(1).min(len);
+        let y_min = top + row_top(min_row);
+        let y_max = if max_row < len {
+            top + row_top(max_row)
+        } else {
+            top + content_height
+        };
+        let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), y_min..=y_max);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.skip_ahead_auto_ids(min_row);
+            for pos in min_row..max_row {
+                let is_current = current == Some(pos);
+                let height = if is_current {
+                    current_row_height
+                } else {
+                    row_height
+                };
+                add_row(ui, pos, is_current, height);
+            }
+        });
+    })
 }
 
 /// Offset that keeps the followed queue row visible with the smallest scroll
@@ -4173,6 +4329,67 @@ fn truncate(text: &str, max_chars: usize) -> String {
     truncated
 }
 
+fn measure_text(ui: &egui::Ui, text: &str, font: &egui::FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), TEXT_COLOR)
+        .size()
+        .x
+}
+
+/// Truncates `text` with a trailing `...` so it fits in `max_width` pixels.
+fn truncate_to_width(ui: &egui::Ui, text: &str, font: &egui::FontId, max_width: f32) -> String {
+    if measure_text(ui, text, font) <= max_width {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let prefix: String = chars[..mid].iter().collect();
+        if measure_text(ui, &format!("{prefix}..."), font) <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        return "...".to_string();
+    }
+    let prefix: String = chars[..lo].iter().collect();
+    format!("{prefix}...")
+}
+
+/// Builds a `prefix + artist - title` row label that fills the available row
+/// width, giving the title priority when the text has to be truncated.
+fn fit_song_row_text(
+    ui: &egui::Ui,
+    prefix: &str,
+    artist: &str,
+    title: &str,
+    font: &egui::FontId,
+    max_width: f32,
+) -> String {
+    let full = format!("{prefix}{artist} - {title}");
+    if measure_text(ui, &full, font) <= max_width {
+        return full;
+    }
+    let sep = " - ";
+    let available =
+        (max_width - measure_text(ui, prefix, font) - measure_text(ui, sep, font)).max(0.0);
+    if available <= 0.0 {
+        return truncate_to_width(ui, &full, font, max_width);
+    }
+    let artist_reserve = if artist.is_empty() {
+        0.0
+    } else {
+        measure_text(ui, artist, font).min(available * 0.35)
+    };
+    let title_part = truncate_to_width(ui, title, font, available - artist_reserve);
+    let title_width = measure_text(ui, &title_part, font);
+    let artist_part = truncate_to_width(ui, artist, font, (available - title_width).max(0.0));
+    format!("{prefix}{artist_part}{sep}{title_part}")
+}
+
 fn terms_match(terms: &[String], haystack: &str) -> bool {
     let haystack = haystack.to_lowercase();
     terms.iter().all(|term| haystack.contains(term))
@@ -4288,6 +4505,10 @@ fn track_display(track: &Track) -> String {
     }
 }
 
+fn song_tooltip(track: &Track) -> String {
+    format!("{} — {}", track.artist_line(), track.title)
+}
+
 fn is_current_track(current: Option<&Track>, track: &Track) -> bool {
     current.is_some_and(|current| current.id == track.id)
 }
@@ -4332,44 +4553,6 @@ fn request_song_context_menu(ui: &egui::Ui, response: &egui::Response, tracks: V
     });
 }
 
-/// How Shift/Ctrl+click selects rows in a list.
-#[derive(Debug, Clone, Copy)]
-enum ModifierSelect<'a> {
-    /// Shift selects a contiguous range, Ctrl toggles a single row.
-    Standard,
-    /// Shift/Ctrl selects every row sharing the clicked row's album.
-    SameAlbum(&'a [Track]),
-    /// Shift/Ctrl selects every row in the scope.
-    AllRows(usize),
-}
-
-fn same_album(a: &Track, b: &Track) -> bool {
-    match (a.album_id.as_deref(), b.album_id.as_deref()) {
-        (Some(a_id), Some(b_id)) => a_id == b_id,
-        _ => match (a.album.as_deref(), b.album.as_deref()) {
-            (Some(a_album), Some(b_album)) => a_album == b_album,
-            _ => false,
-        },
-    }
-}
-
-fn album_positions(tracks: &[Track], pos: usize) -> Option<Vec<usize>> {
-    let clicked = tracks.get(pos)?;
-    let has_album = clicked.album_id.as_deref().is_some_and(|id| !id.is_empty())
-        || clicked.album.as_deref().is_some_and(|name| !name.is_empty());
-    if !has_album {
-        return None;
-    }
-    Some(
-        tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, track)| same_album(clicked, track))
-            .map(|(index, _)| index)
-            .collect(),
-    )
-}
-
 /// Handles Ctrl+click selection toggling, Shift+click range selection and
 /// right-click menu requests for one song row. Returns true when a plain click
 /// should activate (play) the row.
@@ -4380,7 +4563,6 @@ fn song_row_interaction(
     scope: &SelectionScope,
     pos: usize,
     track_at: impl Fn(usize) -> Option<Track>,
-    modifier: ModifierSelect<'_>,
 ) -> bool {
     let mut activate = false;
     if song_row_clicked(ui.ctx(), row) {
@@ -4390,23 +4572,7 @@ fn song_row_interaction(
                 input.modifiers.ctrl || input.modifiers.command,
             )
         });
-        if shift || ctrl {
-            match modifier {
-                ModifierSelect::Standard => selection.primary_click(scope, pos, shift, ctrl),
-                ModifierSelect::AllRows(count) => {
-                    selection.select_positions(scope, pos, 0..count);
-                }
-                ModifierSelect::SameAlbum(tracks) => {
-                    if let Some(positions) = album_positions(tracks, pos) {
-                        selection.select_positions(scope, pos, positions);
-                    } else {
-                        selection.primary_click(scope, pos, shift, ctrl);
-                    }
-                }
-            }
-        } else {
-            selection.primary_click(scope, pos, false, false);
-        }
+        selection.primary_click(scope, pos, shift, ctrl);
         activate = !shift && !ctrl;
     }
     if row.secondary_clicked() {
@@ -4602,19 +4768,28 @@ fn tree_label_button(
     selected: bool,
 ) -> egui::Response {
     let width = (ui.available_width() - 2.0).max(40.0);
-    let max_chars = ((width / 5.8).floor() as usize).max(6);
-    let label = truncate(text, max_chars);
-    let mut rich = egui::RichText::new(&label).size(10.5);
+    let font_size = if current {
+        CURRENT_ROW_FONT_SIZE
+    } else {
+        ROW_FONT_SIZE
+    };
+    let font = egui::FontId::proportional(font_size);
+    let label = truncate_to_width(ui, text, &font, (width - 10.0).max(20.0));
+    let height = if current {
+        TREE_ROW_HEIGHT * CURRENT_ROW_SCALE
+    } else {
+        TREE_ROW_HEIGHT
+    };
+    let mut rich = egui::RichText::new(&label).size(font_size);
     if current {
         rich = rich.color(Color32::TRANSPARENT);
     } else if selected {
         rich = rich.color(ROW_SELECTED_TEXT);
     }
-    let mut button =
-        egui::Button::new(rich.atom_grow(true).atom_align(egui::Align2::LEFT_CENTER))
-            .min_size(egui::vec2(width, 17.0))
-            .selected(current || selected)
-            .small();
+    let mut button = egui::Button::new(rich.atom_grow(true).atom_align(egui::Align2::LEFT_CENTER))
+        .min_size(egui::vec2(width, height))
+        .selected(current || selected)
+        .small();
     if selected && !current {
         button = button.fill(ROW_SELECTION_FILL);
     }
@@ -4623,7 +4798,7 @@ fn tree_label_button(
         paint_current_selected_fill(ui, &row);
     }
     if current {
-        paint_bold_button_text(ui, &row, &label, ROW_SELECTED_TEXT);
+        paint_bold_button_text(ui, &row, &label, ROW_SELECTED_TEXT, font_size);
     }
     row
 }
@@ -4640,7 +4815,7 @@ fn tree_song_row(
         tree_indent(ui, depth);
         ui.add_space(18.0);
         tree_icon(ui, Icon::Song, MUTED_COLOR);
-        tree_label_button(ui, label, current, selected)
+        tree_label_button(ui, label, current, selected).on_hover_text(label)
     })
     .inner
 }
@@ -4680,13 +4855,14 @@ fn paint_bold_button_text(
     row: &egui::Response,
     text: &str,
     color: Color32,
+    font_size: f32,
 ) {
     let rect = row.rect;
     let pos = egui::pos2(
         rect.left() + ui.spacing().button_padding.x,
         rect.center().y,
     );
-    let font = egui::FontId::proportional(10.5);
+    let font = egui::FontId::proportional(font_size);
     let painter = ui.painter().with_clip_rect(rect);
     painter.text(pos, egui::Align2::LEFT_CENTER, text, font.clone(), color);
     painter.text(
@@ -4955,58 +5131,13 @@ mod tests {
     }
 
     #[test]
-    fn album_positions_groups_tracks_by_album_id() {
-        let tracks = vec![
-            Track::yandex(
-                "1",
-                "A1",
-                Vec::new(),
-                Some("Album A".into()),
-                Some("10".into()),
-                1000,
-                None,
-            ),
-            Track::yandex(
-                "2",
-                "B1",
-                Vec::new(),
-                Some("Album B".into()),
-                Some("20".into()),
-                1000,
-                None,
-            ),
-            Track::yandex(
-                "3",
-                "A2",
-                Vec::new(),
-                Some("Album A".into()),
-                Some("10".into()),
-                1000,
-                None,
-            ),
-        ];
-        assert_eq!(album_positions(&tracks, 0), Some(vec![0, 2]));
-        assert_eq!(album_positions(&tracks, 1), Some(vec![1]));
-    }
-
-    #[test]
-    fn album_positions_falls_back_to_album_name() {
-        let tracks = vec![
-            Track::yandex("1", "A1", Vec::new(), Some("Album A".into()), None, 1000, None),
-            Track::yandex("2", "B1", Vec::new(), Some("Album B".into()), None, 1000, None),
-            Track::yandex("3", "A2", Vec::new(), Some("Album A".into()), None, 1000, None),
-        ];
-        assert_eq!(album_positions(&tracks, 0), Some(vec![0, 2]));
-    }
-
-    #[test]
-    fn album_positions_returns_none_without_album_metadata() {
-        let tracks = vec![
-            Track::local(PathBuf::from("/music/one.mp3"), "One", 1000),
-            Track::local(PathBuf::from("/music/two.mp3"), "Two", 1000),
-        ];
-        assert_eq!(album_positions(&tracks, 0), None);
-        assert_eq!(album_positions(&tracks, 5), None);
+    fn shift_click_without_anchor_selects_single_row() {
+        let mut selection = SongSelectionState::default();
+        let scope = SelectionScope::SearchSongs;
+        selection.primary_click(&scope, 3, true, false);
+        assert!(selection.is_selected(&scope, 3));
+        assert!(!selection.is_selected(&scope, 2));
+        assert!(!selection.is_selected(&scope, 4));
     }
 
     #[test]
