@@ -1,18 +1,22 @@
 pub mod auth;
 pub mod browser_login;
 pub mod client;
+mod parse;
+mod signing;
 
-use std::collections::HashSet;
+pub use parse::parse_cover_url;
+
+use parse::*;
+use signing::*;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::Engine as _;
-use md5::{Digest, Md5};
 use serde_json::{Value, json};
 
 use crate::error::{Result, RumpError};
 use crate::model::{
-    AlbumSummary, ArtistSummary, PlaylistSummary, SearchResult, SearchResultKind, Station,
+    AlbumSummary, ArtistSummary, PlaylistSummary, SearchResult, Station,
     StreamSource, Track,
 };
 use crate::providers::MusicProvider;
@@ -23,12 +27,6 @@ use crate::util::{encode_path_segment, iso8601_utc_now, now_ms};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-/// Secret used by the Yandex Music desktop clients to sign stream URLs.
-const DOWNLOAD_SECRET: &str = "XGRlBW9FXlekgbPRRHuSiA";
-/// Secret used to sign timed LRC lyrics requests (same as yaamp/desktop clients).
-const LYRICS_SECRET: &str = "p93jhgh689SBReK6ghtw62";
-/// Android client UA required by the timed lyrics endpoint.
-const LYRICS_USER_AGENT: &str = "YandexMusicAndroid/24023621";
 const RADIO_FROM: &str = "web-main-rup-radio-main";
 const TRACKS_CHUNK: usize = 100;
 const ARTIST_ALBUMS_LIMIT: usize = 100;
@@ -798,404 +796,30 @@ impl MusicProvider for YandexProvider {
     }
 }
 
-fn build_signed_stream_url(host: &str, path: &str, timestamp: &str, signature: &str) -> String {
-    let trimmed_path = path.strip_prefix('/').unwrap_or(path);
-    let seed = format!("{DOWNLOAD_SECRET}{trimmed_path}{signature}");
-    let sign = md5_hex(seed.as_bytes());
-    format!("https://{host}/get-mp3/{sign}/{timestamp}{path}")
-}
 
-fn md5_hex(data: &[u8]) -> String {
-    let mut hasher = Md5::new();
-    hasher.update(data);
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
 
-pub fn parse_cover_url(raw: &str) -> String {
-    let sized = raw.replacen("%%", "200x200", 1);
-    if sized.starts_with("//") {
-        format!("https:{sized}")
-    } else if sized.starts_with("http://") || sized.starts_with("https://") {
-        sized
-    } else {
-        format!("https://{sized}")
-    }
-}
 
-/// Extracts full lyrics from a `/tracks/{id}/supplement` result (tolerates older shapes).
-fn parse_lyrics(value: &Value) -> Option<String> {
-    let lyrics = value.get("lyrics")?;
-    let text = match lyrics {
-        Value::String(text) => text.as_str(),
-        Value::Object(map) => ["fullLyrics", "full_lyrics", "lyrics", "text"]
-            .iter()
-            .find_map(|key| map.get(*key).and_then(Value::as_str))?,
-        _ => return None,
-    };
-    normalize_lyrics_text(text)
-}
 
-fn normalize_lyrics_text(text: &str) -> Option<String> {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let trimmed = normalized.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
 
-fn lyrics_signature(track_id: &str, timestamp: u64) -> String {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, LYRICS_SECRET.as_bytes());
-    let tag = ring::hmac::sign(&key, format!("{track_id}{timestamp}").as_bytes());
-    base64::engine::general_purpose::STANDARD.encode(tag.as_ref())
-}
 
-fn timed_lyrics_path(track_id: &str, timestamp: u64) -> Option<String> {
-    let numeric = track_id.split(':').next()?.trim();
-    if numeric.is_empty() || !numeric.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let signature = lyrics_signature(numeric, timestamp);
-    Some(format!(
-        "/tracks/{}/lyrics?format=LRC&timeStamp={timestamp}&sign={}",
-        encode_path_segment(track_id),
-        encode_path_segment(&signature)
-    ))
-}
 
-fn parse_timed_lyrics_url(value: &Value) -> Option<&str> {
-    value
-        .get("downloadUrl")
-        .or_else(|| value.get("download_url"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-}
 
-async fn fetch_timed_lyrics(
-    client: &YandexClient,
-    track_id: &str,
-    timestamp: u64,
-) -> Result<Option<String>> {
-    let Some(path) = timed_lyrics_path(track_id, timestamp) else {
-        return Ok(None);
-    };
-    let value = client.get_with_user_agent(&path, LYRICS_USER_AGENT).await?;
-    let Some(url) = parse_timed_lyrics_url(&value) else {
-        return Ok(None);
-    };
-    let raw = client.get_text_unauthenticated(url).await?;
-    Ok(normalize_lyrics_text(&raw))
-}
 
-fn playlist_insert_diff(track_id: &str, album_id: &str, at: usize) -> String {
-    json!([{
-        "op": "insert",
-        "at": at,
-        "tracks": [{ "id": track_id, "albumId": album_id }],
-    }])
-    .to_string()
-}
 
-fn parse_chart_tracks(value: &Value) -> Vec<Track> {
-    value
-        .pointer("/chart/tracks")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.get("track").and_then(parse_track))
-                .collect()
-        })
-        .unwrap_or_default()
-}
 
-fn parse_chart_track_ids(value: &Value) -> Vec<String> {
-    value
-        .pointer("/chart/tracks")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    item.pointer("/track/id")
-                        .and_then(value_to_string)
-                        .or_else(|| item.get("id").and_then(value_to_string))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
 
-fn parse_sequence_tracks(value: &Value) -> Vec<Track> {
-    value
-        .get("sequence")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.get("track").and_then(parse_track))
-                .collect()
-        })
-        .unwrap_or_default()
-}
 
-fn parse_track(value: &Value) -> Option<Track> {
-    let track_id = value
-        .get("id")
-        .or_else(|| value.get("realId"))
-        .and_then(value_to_string)?;
-    let title = value
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or("Unknown")
-        .to_string();
-    let artists = value
-        .get("artists")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|artist| artist.get("name").and_then(Value::as_str).map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    let albums = value.get("albums").and_then(Value::as_array);
-    let album = albums
-        .and_then(|items| items.first())
-        .and_then(|album| album.get("title"))
-        .and_then(Value::as_str)
-        .map(String::from);
-    let album_id = albums
-        .and_then(|items| items.first())
-        .and_then(|album| album.get("id"))
-        .and_then(value_to_string);
-    let duration_ms = value
-        .get("durationMs")
-        .or_else(|| value.get("duration_ms"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cover_url = value
-        .get("coverUri")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            albums
-                .and_then(|items| items.first())
-                .and_then(|album| album.get("coverUri"))
-                .and_then(Value::as_str)
-        })
-        .map(parse_cover_url);
-    Some(Track::yandex(
-        track_id,
-        title,
-        artists,
-        album,
-        album_id,
-        duration_ms,
-        cover_url,
-    ))
-}
 
-fn extract_track_ids(value: &Value) -> Vec<String> {
-    let candidate = value.get("tracks").unwrap_or(value);
-    let Some(items) = candidate.as_array() else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|item| {
-            value_to_string(item)
-                .or_else(|| item.get("id").and_then(value_to_string))
-                .or_else(|| item.pointer("/track/id").and_then(value_to_string))
-        })
-        .collect()
-}
 
-/// Parses album entries from `/artists/{id}/direct-albums` (or similar album lists).
-fn parse_artist_albums(value: &Value) -> Vec<AlbumSummary> {
-    let candidates = value
-        .pointer("/result/albums")
-        .and_then(Value::as_array)
-        .or_else(|| value.pointer("/result").and_then(Value::as_array))
-        .or_else(|| value.get("albums").and_then(Value::as_array))
-        .or_else(|| value.as_array());
-    let Some(items) = candidates else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for item in items {
-        let id = item
-            .get("id")
-            .or_else(|| item.get("album_id"))
-            .or_else(|| item.get("albumId"))
-            .and_then(value_to_string);
-        let title = item
-            .get("title")
-            .and_then(Value::as_str)
-            .or_else(|| item.get("name").and_then(Value::as_str))
-            .or_else(|| item.pointer("/album/title").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
-        let (Some(id), Some(title)) = (id, title) else {
-            continue;
-        };
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        out.push(AlbumSummary {
-            id,
-            title: title.to_string(),
-        });
-        if out.len() >= ARTIST_ALBUMS_LIMIT {
-            break;
-        }
-    }
-    out
-}
 
-fn search_section<'a>(value: &'a Value, key: &str) -> &'a [Value] {
-    value
-        .pointer(&format!("/{key}/results"))
-        .and_then(Value::as_array)
-        .or_else(|| {
-            value
-                .pointer(&format!("/result/{key}/results"))
-                .and_then(Value::as_array)
-        })
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
-}
 
-fn parse_suggest_best(value: &Value) -> Option<SearchResult> {
-    let best = value.get("best").filter(|v| !v.is_null())?;
-    let kind = best.get("type").and_then(Value::as_str)?;
-    let result = best.get("result")?;
-    let id = result.get("id").and_then(value_to_string)?;
-    match kind {
-        "artist" => {
-            let name = result
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty())?;
-            Some(SearchResult {
-                kind: SearchResultKind::Artist,
-                id,
-                name: name.to_string(),
-            })
-        }
-        "album" => {
-            let name = result
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty())?;
-            Some(SearchResult {
-                kind: SearchResultKind::Album,
-                id,
-                name: name.to_string(),
-            })
-        }
-        _ => None,
-    }
-}
 
-/// Parses artists and albums from a `/search` response, capped per kind.
-fn parse_search_results(value: &Value) -> Vec<SearchResult> {
-    let mut out = Vec::new();
-    let mut seen_artists = HashSet::new();
-    for item in search_section(value, "artists")
-        .iter()
-        .take(SEARCH_CATALOG_LIMIT)
-    {
-        let Some(id) = item
-            .get("id")
-            .or_else(|| item.get("artist_id"))
-            .and_then(value_to_string)
-        else {
-            continue;
-        };
-        let Some(name) = item
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        else {
-            continue;
-        };
-        if seen_artists.insert(id.clone()) {
-            out.push(SearchResult {
-                kind: SearchResultKind::Artist,
-                id,
-                name: name.to_string(),
-            });
-        }
-    }
-    let mut seen_albums = HashSet::new();
-    for item in search_section(value, "albums")
-        .iter()
-        .take(SEARCH_CATALOG_LIMIT)
-    {
-        let Some(id) = item
-            .get("id")
-            .or_else(|| item.get("album_id"))
-            .and_then(value_to_string)
-        else {
-            continue;
-        };
-        let Some(name) = item
-            .get("title")
-            .and_then(Value::as_str)
-            .or_else(|| item.get("name").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        else {
-            continue;
-        };
-        if seen_albums.insert(id.clone()) {
-            out.push(SearchResult {
-                kind: SearchResultKind::Album,
-                id,
-                name: name.to_string(),
-            });
-        }
-    }
-    out
-}
 
-fn merge_catalog(suggest: Option<SearchResult>, search: Vec<SearchResult>) -> Vec<SearchResult> {
-    let mut artists = Vec::new();
-    let mut albums = Vec::new();
-    if let Some(best) = suggest {
-        match best.kind {
-            SearchResultKind::Artist => artists.push(best),
-            SearchResultKind::Album => albums.push(best),
-        }
-    }
-    for item in search {
-        let bucket = match item.kind {
-            SearchResultKind::Artist => &mut artists,
-            SearchResultKind::Album => &mut albums,
-        };
-        if !bucket.iter().any(|existing| existing.id == item.id) {
-            bucket.push(item);
-        }
-    }
-    artists.truncate(SEARCH_CATALOG_LIMIT);
-    albums.truncate(SEARCH_CATALOG_LIMIT);
-    artists.extend(albums);
-    artists
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::SearchResultKind;
 
     #[test]
     fn md5_matches_known_vectors() {

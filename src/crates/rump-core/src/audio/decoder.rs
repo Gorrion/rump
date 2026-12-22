@@ -147,7 +147,7 @@ impl FileDecoder {
                     if channel_count > 0 {
                         self.channels = channel_count;
                     }
-                    let needed = decoded.capacity() as usize * channel_count.max(1);
+                    let needed = decoded.capacity() * channel_count.max(1);
                     let needs_new = self
                         .sample_buf
                         .as_ref()

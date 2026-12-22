@@ -286,7 +286,7 @@ mod tests {
         let baseline = rms(&input[frames / 2..]);
 
         let settings = band_only(KHZ_BAND, 12.0);
-        assert!(EQUALIZER_BAND_FREQS[KHZ_BAND] == 1000.0);
+        assert_eq!(EQUALIZER_BAND_FREQS[KHZ_BAND], 1000.0);
         let mut buffer = input;
         let mut eq = Equalizer::new(settings);
         eq.process_interleaved(&mut buffer, 1, SR);

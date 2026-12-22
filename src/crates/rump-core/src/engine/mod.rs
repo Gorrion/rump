@@ -1,0 +1,816 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+
+use crate::audio::{AudioCommand, AudioConfig, AudioNotice, Progress, VizTap, spawn_audio_worker};
+use crate::cache::StreamCache;
+use crate::dislikes::DislikedTracks;
+use crate::error::{Result, RumpError};
+use crate::events::Event;
+use crate::history::History;
+use crate::model::{
+    AlbumSummary, ArtistSummary, EqualizerSettings, Message, MessageLevel, PlaybackStatus,
+    PlayerSnapshot, PlaylistSummary, QueueSnapshot, RepeatMode, SearchResponse, Station, Track,
+    TrackSource, VizFrame,
+};
+use crate::paths::Paths;
+use crate::providers::yandex::auth::TokenSource;
+use crate::providers::yandex::browser_login;
+use crate::providers::yandex_track_id;
+use crate::providers::{LocalProvider, MY_WAVE_STATION, MusicProvider, TokenStore, YandexProvider};
+use crate::queue::Queue;
+use crate::settings::Settings;
+
+const EVENT_BUFFER: usize = 512;
+const VIZ_TICK: Duration = Duration::from_millis(40);
+const STATE_TICKS: u32 = 12;
+const LOCAL_PLAY_LIMIT: usize = 1000;
+const LYRICS_CACHE_LIMIT: usize = 256;
+const BROWSER_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Construction options for the headless engine.
+#[derive(Debug, Clone)]
+pub struct EngineOptions {
+    pub paths: Paths,
+    pub audio_device: Option<String>,
+    pub force_null_audio: bool,
+    /// When set, starts the local HTTP API on this port (`0` picks a free port).
+    pub http_port: Option<u16>,
+}
+
+impl EngineOptions {
+    pub fn new(paths: Paths) -> Self {
+        Self {
+            paths,
+            audio_device: None,
+            force_null_audio: false,
+            http_port: None,
+        }
+    }
+}
+
+struct State {
+    queue: Queue,
+    /// Playback list for views that play without touching the user queue
+    /// (history, search). When `Some`, playback navigation uses this list.
+    transient: Option<Queue>,
+    status: PlaybackStatus,
+    current: Option<Track>,
+    volume: u8,
+    repeat: RepeatMode,
+    source: Option<String>,
+    error: Option<String>,
+    audio_backend: Option<String>,
+    playback_id: u64,
+    radio_generation: u64,
+}
+
+impl State {
+    fn active_list(&self) -> &Queue {
+        self.transient.as_ref().unwrap_or(&self.queue)
+    }
+
+    fn active_list_mut(&mut self) -> &mut Queue {
+        self.transient.as_mut().unwrap_or(&mut self.queue)
+    }
+}
+
+#[derive(Default)]
+struct LoginState {
+    cancel: Option<Arc<AtomicBool>>,
+    error: Option<String>,
+}
+
+struct Inner {
+    paths: Paths,
+    state: Mutex<State>,
+    settings: Mutex<Settings>,
+    history: Mutex<History>,
+    disliked: Mutex<DislikedTracks>,
+    yandex: Arc<YandexProvider>,
+    local: Arc<LocalProvider>,
+    cache: Arc<StreamCache>,
+    audio_tx: Mutex<Sender<AudioCommand>>,
+    audio_join: Mutex<Option<std::thread::JoinHandle<()>>>,
+    events: broadcast::Sender<Event>,
+    tap: Arc<VizTap>,
+    progress: Arc<Progress>,
+    load_seq: AtomicU64,
+    http_port: AtomicU16,
+    lyrics_cache: Mutex<HashMap<String, Option<String>>>,
+    login: Mutex<LoginState>,
+    login_task: Mutex<Option<JoinHandle<()>>>,
+    viz_task: Mutex<Option<JoinHandle<()>>>,
+    http_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Headless audio engine: queue, playback pipeline, providers, history and events.
+/// Cloning is cheap; all clones share the same state.
+#[derive(Clone)]
+pub struct Engine {
+    inner: Arc<Inner>,
+}
+
+mod playback;
+mod providers;
+mod queue;
+mod radio;
+mod state;
+#[cfg(test)]
+mod tests;
+
+impl Engine {
+    pub async fn new(options: EngineOptions) -> Result<Self> {
+        options.paths.ensure_dirs()?;
+        let settings = Settings::load_from(&options.paths);
+        let history = History::load(&options.paths.history_path());
+        let disliked = DislikedTracks::load(&options.paths.disliked_tracks_path());
+        let local = Arc::new(LocalProvider::new(settings.music_dirs.clone()));
+        let token_store = TokenStore::new(options.paths.token_path());
+        let yandex = Arc::new(YandexProvider::new(token_store)?);
+        let cache = Arc::new(StreamCache::new(
+            options.paths.streams_cache_dir(),
+            yandex.http_client(),
+        ));
+        let tap = Arc::new(VizTap::new());
+        let progress = Arc::new(Progress::new());
+        let volume = settings.volume.min(100);
+
+        let force_null = options.force_null_audio || env_flag("RUMP_AUDIO_NULL");
+        let device = options
+            .audio_device
+            .clone()
+            .or_else(|| env_non_empty("RUMP_AUDIO_DEVICE"))
+            .or_else(|| {
+                settings
+                    .audio_device
+                    .clone()
+                    .filter(|d| !d.trim().is_empty())
+            });
+
+        let (notices_tx, mut notices_rx) = mpsc::unbounded_channel::<AudioNotice>();
+        let (audio_tx, audio_join) = spawn_audio_worker(
+            AudioConfig { device, force_null },
+            progress.clone(),
+            tap.clone(),
+            notices_tx,
+        );
+        let _ = audio_tx.send(AudioCommand::SetVolume {
+            volume: volume as f32 / 100.0,
+        });
+        let _ = audio_tx.send(AudioCommand::SetEqualizer {
+            equalizer: settings.equalizer.clone().clamped(),
+        });
+        let (events, _) = broadcast::channel(EVENT_BUFFER);
+
+        let inner = Arc::new(Inner {
+            paths: options.paths,
+            state: Mutex::new(State {
+                queue: Queue::new(),
+                transient: None,
+                status: PlaybackStatus::Stopped,
+                current: None,
+                volume,
+                repeat: RepeatMode::Off,
+                source: None,
+                error: None,
+                audio_backend: None,
+                playback_id: 0,
+                radio_generation: 0,
+            }),
+            settings: Mutex::new(settings),
+            history: Mutex::new(history),
+            disliked: Mutex::new(disliked),
+            yandex,
+            local,
+            cache,
+            audio_tx: Mutex::new(audio_tx),
+            audio_join: Mutex::new(Some(audio_join)),
+            events,
+            tap,
+            progress,
+            load_seq: AtomicU64::new(0),
+            http_port: AtomicU16::new(0),
+            lyrics_cache: Mutex::new(HashMap::new()),
+            login: Mutex::new(LoginState::default()),
+            login_task: Mutex::new(None),
+            viz_task: Mutex::new(None),
+            http_task: Mutex::new(None),
+        });
+
+        let weak = Arc::downgrade(&inner);
+        tokio::spawn(async move {
+            while let Some(notice) = notices_rx.recv().await {
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                inner.handle_notice(notice).await;
+            }
+        });
+
+        let weak = Arc::downgrade(&inner);
+        let viz_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(VIZ_TICK);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut ticks: u32 = 0;
+            loop {
+                ticker.tick().await;
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                if inner.events.receiver_count() > 0 {
+                    let frame = inner.tap.snapshot();
+                    let _ = inner.events.send(Event::Viz(frame));
+                }
+                ticks = ticks.wrapping_add(1);
+                if ticks % STATE_TICKS == 0 {
+                    let active = matches!(
+                        lock(&inner.state).status,
+                        PlaybackStatus::Playing | PlaybackStatus::Loading
+                    );
+                    if active {
+                        inner.emit_state();
+                    }
+                }
+            }
+        });
+        *lock(&inner.viz_task) = Some(viz_task);
+
+        let engine = Engine { inner };
+        let http_port = options.http_port.or_else(|| {
+            let settings = lock(&engine.inner.settings);
+            settings.http.enabled.then_some(settings.http.port)
+        });
+        if let Some(port) = http_port {
+            match crate::http_api::spawn(engine.clone(), port).await {
+                Ok((actual_port, handle)) => {
+                    engine.inner.http_port.store(actual_port, Ordering::Relaxed);
+                    *lock(&engine.inner.http_task) = Some(handle);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, port, "failed to start HTTP API");
+                }
+            }
+        }
+        Ok(engine)
+    }
+
+    pub fn snapshot(&self) -> PlayerSnapshot {
+        self.inner.snapshot()
+    }
+
+    pub fn queue_snapshot(&self) -> QueueSnapshot {
+        self.inner.queue_snapshot()
+    }
+
+    pub fn viz_snapshot(&self) -> VizFrame {
+        self.inner.tap.snapshot()
+    }
+
+    pub fn history_entries(&self) -> Vec<crate::model::HistoryEntry> {
+        lock(&self.inner.history).entries().to_vec()
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.inner.events.subscribe()
+    }
+
+    pub fn token_source(&self) -> Result<TokenSource> {
+        self.inner.yandex.token_source()
+    }
+
+    pub fn token_store(&self) -> &TokenStore {
+        self.inner.yandex.token_store()
+    }
+
+    pub fn paths(&self) -> &Paths {
+        &self.inner.paths
+    }
+
+    pub async fn play(&self) -> Result<()> {
+        self.inner.play().await
+    }
+
+    pub async fn pause(&self) -> Result<()> {
+        self.inner.pause().await
+    }
+
+    pub async fn toggle(&self) -> Result<()> {
+        let status = lock(&self.inner.state).status;
+        match status {
+            PlaybackStatus::Playing | PlaybackStatus::Loading => self.pause().await,
+            PlaybackStatus::Paused | PlaybackStatus::Stopped => self.play().await,
+        }
+    }
+
+    pub async fn stop(&self) -> Result<()> {
+        self.inner.stop().await;
+        Ok(())
+    }
+
+    pub async fn next(&self) -> Result<()> {
+        self.inner.next().await
+    }
+
+    pub async fn previous(&self) -> Result<()> {
+        self.inner.previous().await
+    }
+
+    pub async fn seek(&self, ms: u64) -> Result<()> {
+        self.inner.seek(ms);
+        Ok(())
+    }
+
+    pub fn set_volume(&self, volume: u8) -> Result<()> {
+        self.inner.set_volume(volume);
+        Ok(())
+    }
+
+    pub fn equalizer(&self) -> EqualizerSettings {
+        lock(&self.inner.settings).equalizer.clone().clamped()
+    }
+
+    pub fn set_equalizer(&self, equalizer: EqualizerSettings) -> Result<()> {
+        self.inner.set_equalizer(equalizer);
+        Ok(())
+    }
+
+    pub fn set_repeat(&self, mode: RepeatMode) -> Result<()> {
+        self.inner.set_repeat(mode);
+        Ok(())
+    }
+
+    pub async fn queue_play(&self, index: usize) -> Result<()> {
+        self.inner.queue_play(index).await
+    }
+
+    pub async fn queue_remove(&self, index: usize) -> Result<()> {
+        self.inner.queue_remove(index).await
+    }
+
+    pub async fn queue_append(&self, tracks: Vec<Track>) -> Result<usize> {
+        self.inner.append_tracks(tracks)
+    }
+
+    pub async fn play_tracks(
+        &self,
+        tracks: Vec<Track>,
+        start: Option<usize>,
+        source: Option<String>,
+    ) -> Result<()> {
+        self.inner.play_tracks(tracks, start, source).await
+    }
+
+    /// Plays `tracks` song by song without modifying the user queue.
+    pub async fn play_tracks_transient(
+        &self,
+        tracks: Vec<Track>,
+        start: Option<usize>,
+        source: Option<String>,
+    ) -> Result<()> {
+        self.inner
+            .play_tracks_transient(tracks, start, source)
+            .await
+    }
+
+    pub async fn append_tracks(&self, tracks: Vec<Track>) -> Result<usize> {
+        self.inner.append_tracks(tracks)
+    }
+
+    pub async fn play_paths(&self, paths: &[PathBuf], play: bool) -> Result<Vec<Track>> {
+        let tracks = self.inner.local.tracks_from_paths(paths, LOCAL_PLAY_LIMIT);
+        if tracks.is_empty() {
+            return Err(RumpError::Invalid(
+                "no supported audio files found in the given paths".into(),
+            ));
+        }
+        if play {
+            self.inner
+                .play_tracks(tracks.clone(), Some(0), Some("local".into()))
+                .await?;
+        } else {
+            self.inner.append_tracks(tracks.clone())?;
+        }
+        Ok(tracks)
+    }
+
+    pub fn search_local(&self, query: &str, limit: Option<usize>) -> Vec<Track> {
+        self.inner.local.search(query, limit)
+    }
+
+    pub async fn search(&self, query: &str, limit: Option<usize>) -> Result<SearchResponse> {
+        let (catalog, tracks) = if self.inner.yandex.is_configured() {
+            let catalog = self.inner.yandex.fetch_search_catalog(query).await?;
+            let tracks = self.inner.yandex.fetch_search_tracks(query).await?;
+            (catalog, tracks)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let local = self.inner.local.search(query, limit);
+        Ok(SearchResponse {
+            catalog,
+            tracks,
+            local,
+        })
+    }
+
+    pub async fn liked(&self) -> Result<()> {
+        self.inner.start_liked(true).await
+    }
+
+    pub async fn load_liked(&self) -> Result<()> {
+        self.inner.start_liked(false).await
+    }
+
+    pub async fn mywave(&self) -> Result<()> {
+        self.inner
+            .start_radio(MY_WAVE_STATION, "mywave", 25, true)
+            .await
+    }
+
+    pub async fn load_mywave(&self) -> Result<()> {
+        self.inner
+            .start_radio(MY_WAVE_STATION, "mywave", 25, false)
+            .await
+    }
+
+    pub async fn radio(&self, station_id: &str) -> Result<()> {
+        self.inner.start_radio(station_id, "radio", 15, true).await
+    }
+
+    pub async fn wave_by_track(&self, track_id: &str) -> Result<()> {
+        self.inner.start_wave(track_id, true).await
+    }
+
+    pub async fn load_wave_by_track(&self, track_id: &str) -> Result<()> {
+        self.inner.start_wave(track_id, false).await
+    }
+
+    pub async fn stations(&self) -> Result<Vec<Station>> {
+        self.inner.yandex.fetch_stations().await
+    }
+
+    pub async fn artist(&self, artist_id: &str) -> Result<()> {
+        self.play_artist(artist_id, false).await
+    }
+
+    pub async fn artist_transient(&self, artist_id: &str) -> Result<()> {
+        self.play_artist(artist_id, true).await
+    }
+
+    async fn play_artist(&self, artist_id: &str, transient: bool) -> Result<()> {
+        let tracks = self.inner.yandex.fetch_artist_tracks(artist_id).await?;
+        if tracks.is_empty() {
+            return Err(RumpError::NotFound("artist has no popular tracks".into()));
+        }
+        let source = Some("artist".into());
+        if transient {
+            self.inner
+                .play_tracks_transient(tracks, Some(0), source)
+                .await
+        } else {
+            self.inner.play_tracks(tracks, Some(0), source).await
+        }
+    }
+
+    pub async fn artist_albums(&self, artist_id: &str) -> Result<Vec<AlbumSummary>> {
+        MusicProvider::artist_albums(self.inner.yandex.as_ref(), artist_id).await
+    }
+
+    pub async fn album_tracks(&self, album_id: &str) -> Result<Vec<Track>> {
+        MusicProvider::album_tracks(self.inner.yandex.as_ref(), album_id).await
+    }
+
+    pub async fn album(&self, album_id: &str) -> Result<()> {
+        self.play_album(album_id, false).await
+    }
+
+    pub async fn album_transient(&self, album_id: &str) -> Result<()> {
+        self.play_album(album_id, true).await
+    }
+
+    async fn play_album(&self, album_id: &str, transient: bool) -> Result<()> {
+        let tracks = self.inner.yandex.fetch_album_tracks(album_id).await?;
+        if tracks.is_empty() {
+            return Err(RumpError::NotFound("album has no playable tracks".into()));
+        }
+        let source = Some("album".into());
+        if transient {
+            self.inner
+                .play_tracks_transient(tracks, Some(0), source)
+                .await
+        } else {
+            self.inner.play_tracks(tracks, Some(0), source).await
+        }
+    }
+
+    pub async fn playlist(&self, uid: &str, kind: &str) -> Result<()> {
+        let tracks = self.inner.playlist_tracks(uid, kind).await?;
+        self.inner
+            .play_tracks(tracks, Some(0), Some("playlist".into()))
+            .await
+    }
+
+    pub async fn load_playlist(&self, uid: &str, kind: &str) -> Result<()> {
+        let tracks = self.inner.playlist_tracks(uid, kind).await?;
+        self.inner.load_tracks(tracks, "playlist")
+    }
+
+    pub async fn chart(&self, chart_type: &str) -> Result<()> {
+        let tracks = self.inner.chart_tracks(chart_type).await?;
+        self.inner
+            .play_tracks(tracks, Some(0), Some("chart".into()))
+            .await
+    }
+
+    pub async fn load_chart(&self, chart_type: &str) -> Result<()> {
+        let tracks = self.inner.chart_tracks(chart_type).await?;
+        self.inner.load_tracks(tracks, "chart")
+    }
+
+    pub async fn user_playlists(&self) -> Result<Vec<PlaylistSummary>> {
+        self.inner.yandex.fetch_user_playlists().await
+    }
+
+    pub async fn add_track_to_playlist(&self, uid: &str, kind: &str, track: &Track) -> Result<()> {
+        self.add_tracks_to_playlist(uid, kind, std::slice::from_ref(track))
+            .await
+    }
+
+    pub async fn add_tracks_to_playlist(
+        &self,
+        uid: &str,
+        kind: &str,
+        tracks: &[Track],
+    ) -> Result<()> {
+        if tracks.is_empty() {
+            return Err(RumpError::Invalid("no tracks to add".into()));
+        }
+        for track in tracks {
+            self.inner
+                .yandex
+                .add_track_to_playlist(uid, kind, track)
+                .await?;
+        }
+        let message = if tracks.len() == 1 {
+            "Added to playlist".to_string()
+        } else {
+            format!("Added {} tracks to playlist", tracks.len())
+        };
+        self.inner.emit_message(MessageLevel::Info, message);
+        Ok(())
+    }
+
+    pub async fn create_playlist_with_track(
+        &self,
+        title: &str,
+        track: &Track,
+    ) -> Result<PlaylistSummary> {
+        self.create_playlist_with_tracks(title, std::slice::from_ref(track))
+            .await
+    }
+
+    pub async fn create_playlist_with_tracks(
+        &self,
+        title: &str,
+        tracks: &[Track],
+    ) -> Result<PlaylistSummary> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(RumpError::Invalid("playlist title is required".into()));
+        }
+        if tracks.is_empty() {
+            return Err(RumpError::Invalid("no tracks to add".into()));
+        }
+        if tracks.iter().any(|track| yandex_track_id(track).is_none()) {
+            return Err(RumpError::Invalid(
+                "only Yandex tracks can be added to playlists".into(),
+            ));
+        }
+        let playlist = self.inner.yandex.create_playlist(title).await?;
+        for track in tracks {
+            self.inner
+                .yandex
+                .add_track_to_playlist(&playlist.uid, &playlist.kind, track)
+                .await?;
+        }
+        let message = if tracks.len() == 1 {
+            format!("Added to \"{}\"", playlist.title)
+        } else {
+            format!("Added {} tracks to \"{}\"", tracks.len(), playlist.title)
+        };
+        self.inner.emit_message(MessageLevel::Info, message);
+        Ok(playlist)
+    }
+
+    pub async fn user_artists(&self) -> Result<Vec<ArtistSummary>> {
+        self.inner.yandex.fetch_user_artists().await
+    }
+
+    pub async fn user_albums(&self) -> Result<Vec<AlbumSummary>> {
+        self.inner.yandex.fetch_user_albums().await
+    }
+
+    pub async fn like_current(&self) -> Result<()> {
+        let track = lock(&self.inner.state).current.clone();
+        let track = track.ok_or_else(|| RumpError::Invalid("no current track".into()))?;
+        self.inner.yandex.like(&track).await?;
+        self.inner
+            .emit_message(MessageLevel::Info, "Added to \"Мне нравится\"");
+        Ok(())
+    }
+
+    pub async fn dislike_current(&self) -> Result<()> {
+        let track = lock(&self.inner.state).current.clone();
+        let track = track.ok_or_else(|| RumpError::Invalid("no current track".into()))?;
+        self.inner.yandex.dislike(&track).await?;
+        self.inner.remember_dislike(&track);
+        self.inner.emit_message(MessageLevel::Info, "Dislike sent");
+        Ok(())
+    }
+
+    pub async fn clear_history(&self) -> Result<()> {
+        self.inner.clear_history();
+        Ok(())
+    }
+
+    pub async fn set_token(&self, token: &str) -> Result<TokenSource> {
+        self.inner.yandex.token_store().save(token)?;
+        self.inner.yandex.reload().await;
+        self.inner.emit_state();
+        self.inner.yandex.token_source()
+    }
+
+    pub async fn clear_token(&self) -> Result<bool> {
+        let removed = self.inner.yandex.token_store().clear()?;
+        self.inner.yandex.reload().await;
+        self.inner.emit_state();
+        Ok(removed)
+    }
+
+    /// Opens the Yandex sign-in page in a browser window and captures the token
+    /// automatically once the user finishes signing in.
+    pub async fn start_browser_login(&self) -> Result<()> {
+        if self.inner.yandex.is_configured() {
+            return Err(RumpError::Auth(
+                "Yandex Music is already connected; log out first to sign in with another account"
+                    .into(),
+            ));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut login = lock(&self.inner.login);
+            if login.cancel.is_some() {
+                return Err(RumpError::Auth(
+                    "Yandex Music login is already in progress".into(),
+                ));
+            }
+            login.cancel = Some(cancel.clone());
+            login.error = None;
+        }
+        self.inner.emit_state();
+
+        let profile_dir = self.inner.paths.browser_login_profile_dir();
+        let http = self.inner.yandex.http_client();
+        let session = match browser_login::start(&profile_dir, &http).await {
+            Ok(session) => session,
+            Err(err) => {
+                let mut login = lock(&self.inner.login);
+                login.cancel = None;
+                login.error = Some(err.to_string());
+                drop(login);
+                self.inner.emit_state();
+                return Err(err);
+            }
+        };
+
+        if let Some(previous) = lock(&self.inner.login_task).take() {
+            previous.abort();
+        }
+        let engine = self.clone();
+        let handle = tokio::spawn(async move {
+            let mut session = session;
+            let http = engine.inner.yandex.http_client();
+            let result = session
+                .wait_for_token(&http, BROWSER_LOGIN_TIMEOUT, &cancel)
+                .await;
+            drop(session);
+            engine.finish_browser_login(result, &cancel).await;
+        });
+        *lock(&self.inner.login_task) = Some(handle);
+        Ok(())
+    }
+
+    async fn finish_browser_login(&self, result: Result<String>, cancel: &AtomicBool) {
+        let cancelled = cancel.load(Ordering::SeqCst);
+        let (error, notice): (Option<String>, (MessageLevel, String)) = match result {
+            Ok(token) => match self.inner.yandex.token_store().save(&token) {
+                Ok(()) => {
+                    self.inner.yandex.reload().await;
+                    (
+                        None,
+                        (MessageLevel::Info, "Yandex Music connected".to_string()),
+                    )
+                }
+                Err(err) => {
+                    let message = format!("Yandex Music login failed: {err}");
+                    (Some(err.to_string()), (MessageLevel::Error, message))
+                }
+            },
+            Err(_) if cancelled => (
+                None,
+                (
+                    MessageLevel::Info,
+                    "Yandex Music login cancelled".to_string(),
+                ),
+            ),
+            Err(err) => {
+                let message = format!("Yandex Music login failed: {err}");
+                (Some(err.to_string()), (MessageLevel::Error, message))
+            }
+        };
+        {
+            let mut login = lock(&self.inner.login);
+            login.cancel = None;
+            login.error = error;
+        }
+        self.inner.emit_state();
+        self.inner.emit_message(notice.0, notice.1);
+    }
+
+    pub fn cancel_browser_login(&self) -> bool {
+        let login = lock(&self.inner.login);
+        match &login.cancel {
+            Some(cancel) => {
+                cancel.store(true, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Returns whether a browser login is pending and the last login error, if any.
+    pub fn browser_login_status(&self) -> (bool, Option<String>) {
+        let login = lock(&self.inner.login);
+        (login.cancel.is_some(), login.error.clone())
+    }
+
+    pub async fn lyrics_current(&self) -> Result<Option<String>> {
+        self.inner.lyrics_current().await
+    }
+
+    pub async fn shutdown(&self) {
+        self.inner.send(AudioCommand::Shutdown);
+        if let Some(handle) = lock(&self.inner.login_task).take() {
+            handle.abort();
+        }
+        if let Some(handle) = lock(&self.inner.viz_task).take() {
+            handle.abort();
+        }
+        if let Some(handle) = lock(&self.inner.http_task).take() {
+            handle.abort();
+        }
+        let audio_join = lock(&self.inner.audio_join).take();
+        if let Some(handle) = audio_join {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
+    }
+}
+
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn env_flag(name: &str) -> bool {
+    env_non_empty(name).is_some_and(|value| {
+        !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+fn yandex_id_of(track: &Track) -> Option<String> {
+    match &track.source {
+        TrackSource::Yandex { track_id } => Some(track_id.clone()),
+        _ => None,
+    }
+}
+
