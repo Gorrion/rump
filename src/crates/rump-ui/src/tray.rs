@@ -33,6 +33,7 @@ pub struct RumpTray {
     duration_ms: u64,
     volume: u8,
     repeat: RepeatMode,
+    shuffle: bool,
     connected: bool,
     can_rate: bool,
     playing_icons: Vec<Icon>,
@@ -58,6 +59,7 @@ impl RumpTray {
             duration_ms: 0,
             volume: 0,
             repeat: RepeatMode::Off,
+            shuffle: false,
             connected: false,
             can_rate: false,
             playing_icons: build_icons(true),
@@ -75,6 +77,7 @@ impl RumpTray {
         self.duration_ms = model.snapshot.duration_ms;
         self.volume = model.snapshot.volume;
         self.repeat = model.snapshot.repeat;
+        self.shuffle = model.snapshot.shuffle;
         self.connected = model.connected;
         self.can_rate = model.snapshot.yandex_configured
             && matches!(
@@ -335,6 +338,17 @@ impl Tray for RumpTray {
                 icon_name: "media-playlist-repeat".to_string(),
                 activate: Box::new(|tray: &mut Self| {
                     tray.send_command("repeat", json!({ "mode": "toggle" }));
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            StandardItem {
+                label: format!("Shuffle: {}", if self.shuffle { "On" } else { "Off" }),
+                icon_name: "media-playlist-shuffle".to_string(),
+                activate: Box::new(|tray: &mut Self| {
+                    tray.send_command("shuffle", json!({ "enabled": !tray.shuffle }));
                 }),
                 ..Default::default()
             }

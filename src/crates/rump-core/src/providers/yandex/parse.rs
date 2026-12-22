@@ -93,6 +93,29 @@ pub(super) fn parse_sequence_tracks(value: &Value) -> Vec<Track> {
         .unwrap_or_default()
 }
 
+pub(super) fn parse_playlist_track_ids(value: &Value) -> Vec<String> {
+    value
+        .get("tracks")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    value_to_string(item).or_else(|| item.get("id").and_then(value_to_string))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Playlist entries sometimes carry `trackId:albumId`; compare the track id part only.
+pub(super) fn track_ids_match(candidate: &str, target: &str) -> bool {
+    fn base(id: &str) -> &str {
+        id.split(':').next().unwrap_or(id).trim()
+    }
+    base(candidate) == base(target)
+}
+
 pub(super) fn parse_track(value: &Value) -> Option<Track> {
     let track_id = value
         .get("id")
@@ -103,9 +126,8 @@ pub(super) fn parse_track(value: &Value) -> Option<Track> {
         .and_then(Value::as_str)
         .unwrap_or("Unknown")
         .to_string();
-    let artists = value
-        .get("artists")
-        .and_then(Value::as_array)
+    let artist_entries = value.get("artists").and_then(Value::as_array);
+    let artists = artist_entries
         .map(|items| {
             items
                 .iter()
@@ -113,6 +135,10 @@ pub(super) fn parse_track(value: &Value) -> Option<Track> {
                 .collect()
         })
         .unwrap_or_default();
+    let artist_id = artist_entries
+        .and_then(|items| items.first())
+        .and_then(|artist| artist.get("id"))
+        .and_then(value_to_string);
     let albums = value.get("albums").and_then(Value::as_array);
     let album = albums
         .and_then(|items| items.first())
@@ -142,11 +168,34 @@ pub(super) fn parse_track(value: &Value) -> Option<Track> {
         track_id,
         title,
         artists,
+        artist_id,
         album,
         album_id,
         duration_ms,
         cover_url,
     ))
+}
+
+pub(super) fn parse_library_track_ids(value: &Value) -> Vec<String> {
+    let mut seen = HashSet::new();
+    value
+        .pointer("/library/tracks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            value_to_string(item).or_else(|| item.get("id").and_then(value_to_string))
+        })
+        .filter(|id| seen.insert(id.clone()))
+        .collect()
+}
+
+pub(super) fn dedup_tracks(tracks: Vec<Track>) -> Vec<Track> {
+    let mut seen = HashSet::new();
+    tracks
+        .into_iter()
+        .filter(|track| seen.insert(track.id.clone()))
+        .collect()
 }
 
 pub(super) fn extract_track_ids(value: &Value) -> Vec<String> {
@@ -317,7 +366,10 @@ pub(super) fn parse_search_results(value: &Value) -> Vec<SearchResult> {
     out
 }
 
-pub(super) fn merge_catalog(suggest: Option<SearchResult>, search: Vec<SearchResult>) -> Vec<SearchResult> {
+pub(super) fn merge_catalog(
+    suggest: Option<SearchResult>,
+    search: Vec<SearchResult>,
+) -> Vec<SearchResult> {
     let mut artists = Vec::new();
     let mut albums = Vec::new();
     if let Some(best) = suggest {

@@ -1,17 +1,22 @@
+use super::text::{playlist_matches, track_yandex_id, truncate_to_width, wave_by_song_label};
 use super::*;
-use super::text::{playlist_matches, track_yandex_id, truncate, wave_by_song_label};
 
 impl RumpApp {
     pub(super) fn reset_playlists(&mut self) {
         self.playlists.clear();
         self.playlists_rx = None;
         self.playlists_loaded = false;
+        self.playlists_refresh_pending = false;
     }
 
     pub(super) fn fetch_playlists(&mut self) {
         if self.playlists_rx.is_some() {
             return;
         }
+        self.start_playlists_fetch();
+    }
+
+    fn start_playlists_fetch(&mut self) {
         let (tx, rx) = std::sync::mpsc::channel();
         self.playlists_rx = Some(rx);
         let _ = self.command_tx.send(UiCommand {
@@ -19,6 +24,16 @@ impl RumpApp {
             params: json!({}),
             reply: Some(tx),
         });
+    }
+
+    /// Requests a fresh playlist list; queues another fetch when one is already in flight so the
+    /// final result cannot be clobbered by an older response.
+    pub(super) fn refresh_playlists(&mut self) {
+        if self.playlists_rx.is_some() {
+            self.playlists_refresh_pending = true;
+        } else {
+            self.start_playlists_fetch();
+        }
     }
 
     pub(super) fn poll_playlists_reply(&mut self) {
@@ -37,6 +52,13 @@ impl RumpApp {
         };
         self.playlists_rx = None;
         self.playlists_loaded = true;
+        if self.playlists_refresh_pending {
+            // A newer refresh was requested while this response was in flight;
+            // drop the stale list and fetch again.
+            self.playlists_refresh_pending = false;
+            self.start_playlists_fetch();
+            return;
+        }
         match polled {
             Ok(Ok(value)) => match serde_json::from_value::<Vec<PlaylistSummary>>(value) {
                 Ok(playlists) => self.playlists = playlists,
@@ -60,6 +82,7 @@ impl RumpApp {
         match self.snapshot.source.as_deref() {
             Some("mywave") => "My Wave".to_string(),
             Some("liked") => "Liked".to_string(),
+            Some("disliked") => "Disliked".to_string(),
             Some("playlist") => self
                 .selected_playlist
                 .as_ref()
@@ -91,6 +114,17 @@ impl RumpApp {
     }
 
     pub(super) fn select_playlist(&mut self, playlist: SelectedPlaylist) {
+        let active = matches!(
+            self.snapshot.status,
+            PlaybackStatus::Playing | PlaybackStatus::Paused | PlaybackStatus::Loading
+        );
+        if reselect_reloads_playlist(self.selected_playlist.as_ref(), &playlist, active) {
+            // Re-selecting the active playlist reloads it without restarting playback;
+            // the engine keeps the current track when it is still in the refreshed list.
+            self.refresh_playlists();
+            self.send_playlist_command(&playlist, false);
+            return;
+        }
         self.selected_playlist = Some(playlist.clone());
         self.restore_pending = false;
         self.ui_state
@@ -107,6 +141,15 @@ impl RumpApp {
         self.send_playlist_command(&playlist, true);
     }
 
+    /// Reloads the playlist currently shown in the player after its tracks were edited.
+    pub(super) fn reload_edited_playlist(&mut self, uid: &str, kind: &str) {
+        if let Some(playlist) = self.selected_playlist.clone()
+            && add_targets_selected_playlist(Some(&playlist), uid, kind)
+        {
+            self.send_playlist_command(&playlist, false);
+        }
+    }
+
     pub(super) fn send_playlist_command(&self, playlist: &SelectedPlaylist, autoplay: bool) {
         match playlist {
             SelectedPlaylist::MyWave => {
@@ -115,6 +158,11 @@ impl RumpApp {
             SelectedPlaylist::Liked => {
                 send_cmd(&self.command_tx, "liked", json!({ "autoplay": autoplay }))
             }
+            SelectedPlaylist::Disliked => send_cmd(
+                &self.command_tx,
+                "disliked",
+                json!({ "autoplay": autoplay }),
+            ),
             SelectedPlaylist::User { uid, kind, .. } => send_cmd(
                 &self.command_tx,
                 "playlist",
@@ -206,12 +254,16 @@ impl RumpApp {
                 ui.spacing_mut().button_padding = egui::vec2(4.0, 1.5);
                 let refresh_width = 24.0;
                 let combo_width = (ui.available_width() - refresh_width - 4.0).max(80.0);
+                let label_font = egui::FontId::proportional(10.5);
+                let selected_label =
+                    truncate_to_width(ui, &title, &label_font, (combo_width - 28.0).max(20.0));
                 egui::ComboBox::from_id_salt("yandex_playlist")
                     .width(combo_width)
                     .truncate()
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .selected_text(egui::RichText::new(truncate(&title, 30)).size(10.5))
+                    .selected_text(egui::RichText::new(selected_label).size(10.5))
                     .show_ui(ui, |ui| {
+                        let item_width = (ui.available_width() - 14.0).max(40.0);
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.add(
                             egui::TextEdit::singleline(&mut filter)
@@ -306,7 +358,13 @@ impl RumpApp {
                                 if ui
                                     .selectable_label(
                                         selected_wave,
-                                        egui::RichText::new(truncate(&wave.label, 34)).size(10.5),
+                                        egui::RichText::new(truncate_to_width(
+                                            ui,
+                                            &wave.label,
+                                            &label_font,
+                                            item_width,
+                                        ))
+                                        .size(10.5),
                                     )
                                     .clicked()
                                 {
@@ -323,6 +381,10 @@ impl RumpApp {
                             .iter()
                             .filter(|playlist| playlist_matches(&playlist.title, &query))
                             .collect();
+                        let dislike_shown = playlist_matches("Disliked", &query);
+                        let user_section_shown = !matching.is_empty()
+                            || (loading && playlists.is_empty())
+                            || (playlists.is_empty() && query.is_empty() && !waves_shown);
                         if !matching.is_empty() {
                             if primary_shown || charts_shown || waves_shown {
                                 ui.separator();
@@ -338,8 +400,13 @@ impl RumpApp {
                                 if ui
                                     .selectable_label(
                                         selected_user,
-                                        egui::RichText::new(truncate(&playlist.title, 34))
-                                            .size(10.5),
+                                        egui::RichText::new(truncate_to_width(
+                                            ui,
+                                            &playlist.title,
+                                            &label_font,
+                                            item_width,
+                                        ))
+                                        .size(10.5),
                                     )
                                     .clicked()
                                 {
@@ -365,12 +432,32 @@ impl RumpApp {
                                 ui.separator();
                             }
                             ui.label(egui::RichText::new("No user playlists").weak().size(10.0));
-                        } else if !primary_shown && !charts_shown && !waves_shown {
+                        } else if !primary_shown && !charts_shown && !waves_shown && !dislike_shown
+                        {
                             ui.label(
                                 egui::RichText::new("No matching playlists")
                                     .weak()
                                     .size(10.0),
                             );
+                        }
+
+                        if dislike_shown {
+                            let has_above =
+                                primary_shown || charts_shown || waves_shown || user_section_shown;
+                            if has_above {
+                                ui.separator();
+                            }
+                            let disliked_selected = title == "Disliked";
+                            if ui
+                                .selectable_label(
+                                    disliked_selected,
+                                    egui::RichText::new("Disliked").size(10.5),
+                                )
+                                .clicked()
+                            {
+                                pick = Some(SelectedPlaylist::Disliked);
+                                ui.close();
+                            }
                         }
                     });
                 refresh_clicked = ui
@@ -388,7 +475,44 @@ impl RumpApp {
             self.select_playlist(pick);
         }
         if refresh_clicked {
-            self.fetch_playlists();
+            self.refresh_playlists();
+            if let Some(playlist) = self.selected_playlist.clone()
+                && reloads_playlist_on_refresh(&playlist)
+            {
+                self.send_playlist_command(&playlist, false);
+            }
         }
     }
+}
+
+/// My Wave is a live radio; refreshing it would replace the stream, so only the
+/// playlist list is refreshed for it.
+pub(super) fn reloads_playlist_on_refresh(playlist: &SelectedPlaylist) -> bool {
+    !matches!(playlist, SelectedPlaylist::MyWave)
+}
+
+/// Re-selecting the active playlist reloads it in place instead of restarting
+/// playback from the first track.
+pub(super) fn reselect_reloads_playlist(
+    selected: Option<&SelectedPlaylist>,
+    playlist: &SelectedPlaylist,
+    active: bool,
+) -> bool {
+    active && selected == Some(playlist) && reloads_playlist_on_refresh(playlist)
+}
+
+/// Adding a track to the playlist currently selected in the player should refresh it.
+pub(super) fn add_targets_selected_playlist(
+    selected: Option<&SelectedPlaylist>,
+    uid: &str,
+    kind: &str,
+) -> bool {
+    matches!(
+        selected,
+        Some(SelectedPlaylist::User {
+            uid: selected_uid,
+            kind: selected_kind,
+            ..
+        }) if selected_uid == uid && selected_kind == kind
+    )
 }

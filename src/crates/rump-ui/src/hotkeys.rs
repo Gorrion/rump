@@ -28,6 +28,7 @@ pub const IN_APP_HOTKEYS: &[(&str, &str)] = &[
     ("Up / Down", "Volume +5 / -5"),
     ("S", "Stop"),
     ("R", "Cycle repeat mode"),
+    ("H", "Toggle shuffle"),
     ("Media keys", "Play/pause, next, previous, stop, volume"),
 ];
 
@@ -38,6 +39,7 @@ pub enum HotkeyAction {
     Previous,
     Stop,
     Repeat,
+    Shuffle,
     VolumeUp,
     VolumeDown,
     SeekForward,
@@ -52,6 +54,7 @@ impl HotkeyAction {
             Self::Previous => "previous track",
             Self::Stop => "stop",
             Self::Repeat => "cycle repeat mode",
+            Self::Shuffle => "toggle shuffle",
             Self::VolumeUp => "volume up",
             Self::VolumeDown => "volume down",
             Self::SeekForward => "seek forward",
@@ -109,6 +112,7 @@ pub fn poll_in_app(ctx: &egui::Context) -> Vec<HotkeyAction> {
         hit(none, Key::S, HotkeyAction::Stop);
         hit(none, Key::MediaStop, HotkeyAction::Stop);
         hit(none, Key::R, HotkeyAction::Repeat);
+        hit(none, Key::H, HotkeyAction::Shuffle);
 
         hit(none, Key::ArrowUp, HotkeyAction::VolumeUp);
         hit(none, Key::AudioVolumeUp, HotkeyAction::VolumeUp);
@@ -132,6 +136,10 @@ pub fn command_for_action(
         HotkeyAction::Previous => Some(("prev".to_string(), json!({}))),
         HotkeyAction::Stop => Some(("stop".to_string(), json!({}))),
         HotkeyAction::Repeat => Some(("repeat".to_string(), json!({ "mode": "toggle" }))),
+        HotkeyAction::Shuffle => Some((
+            "shuffle".to_string(),
+            json!({ "enabled": !snapshot.shuffle }),
+        )),
         HotkeyAction::VolumeUp => {
             let value = snapshot.volume.saturating_add(VOLUME_STEP).min(100);
             Some(("volume".to_string(), json!({ "value": value })))
@@ -319,7 +327,9 @@ pub fn spawn_global_hotkeys(
     _command_tx: Sender<UiCommand>,
     _ctx: egui::Context,
 ) {
-    tracing::info!("global hotkeys are not supported on this platform; in-app shortcuts still work");
+    tracing::info!(
+        "global hotkeys are not supported on this platform; in-app shortcuts still work"
+    );
 }
 
 #[cfg(target_os = "linux")]

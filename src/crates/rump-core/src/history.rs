@@ -83,6 +83,7 @@ mod tests {
             id: id.to_string(),
             title: format!("Title {id}"),
             artists: vec!["Artist".into()],
+            artist_id: None,
             album: None,
             album_id: None,
             duration_ms: 1000,

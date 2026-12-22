@@ -30,6 +30,7 @@ const ENDPOINTS: &[&str] = &[
     "/volume?value=50",
     "/seek?ms=60000",
     "/repeat?mode=all",
+    "/shuffle?enabled=true",
     "/mywave",
     "/myloved",
     "/search?query=...",
@@ -82,6 +83,7 @@ pub fn router(engine: Engine) -> Router {
         .route("/volume", get(h_volume))
         .route("/seek", get(h_seek))
         .route("/repeat", get(h_repeat))
+        .route("/shuffle", get(h_shuffle))
         .route("/mywave", get(h_mywave))
         .route("/myloved", get(h_myloved))
         .route("/search", get(h_search))
@@ -246,6 +248,30 @@ async fn h_repeat(
     }
     ok(
         Some(&format!("Repeat {}", mode.as_str())),
+        state_extra(&engine),
+    )
+}
+
+async fn h_shuffle(
+    State(engine): State<Arc<Engine>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResponse {
+    let raw = query
+        .get("enabled")
+        .or_else(|| query.get("value"))
+        .or_else(|| query.get("state"));
+    let enabled = match raw.map(|value| value.trim().to_ascii_lowercase()) {
+        None => !engine.snapshot().shuffle,
+        Some(value) if value == "toggle" => !engine.snapshot().shuffle,
+        Some(value) if matches!(value.as_str(), "on" | "true" | "1" | "yes") => true,
+        Some(value) if matches!(value.as_str(), "off" | "false" | "0" | "no") => false,
+        Some(_) => return fail(StatusCode::BAD_REQUEST, "shuffle must be on, off or toggle"),
+    };
+    if let Err(err) = engine.set_shuffle(enabled) {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+    }
+    ok(
+        Some(&format!("Shuffle {}", if enabled { "on" } else { "off" })),
         state_extra(&engine),
     )
 }

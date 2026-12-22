@@ -23,6 +23,8 @@ pub struct TrackData {
     #[serde(default)]
     pub artists: Vec<String>,
     #[serde(default)]
+    pub artist_id: Option<String>,
+    #[serde(default)]
     pub album: Option<String>,
     #[serde(default)]
     pub album_id: Option<String>,
@@ -73,10 +75,12 @@ impl From<TrackData> for Track {
 }
 
 impl Track {
+    #[allow(clippy::too_many_arguments)]
     pub fn yandex(
         track_id: impl Into<String>,
         title: impl Into<String>,
         artists: Vec<String>,
+        artist_id: Option<String>,
         album: Option<String>,
         album_id: Option<String>,
         duration_ms: u64,
@@ -87,6 +91,7 @@ impl Track {
             id: format!("ym:{track_id}"),
             title: title.into(),
             artists,
+            artist_id,
             album,
             album_id,
             duration_ms,
@@ -100,6 +105,7 @@ impl Track {
             id: format!("local:{}", path.display()),
             title: title.into(),
             artists: Vec::new(),
+            artist_id: None,
             album: None,
             album_id: None,
             duration_ms,
@@ -184,6 +190,8 @@ pub struct PlayerSnapshot {
     #[serde(default)]
     pub repeat: RepeatMode,
     #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
@@ -193,10 +201,15 @@ pub struct PlayerSnapshot {
     pub yandex_configured: bool,
     #[serde(default)]
     pub yandex_login_pending: bool,
+    /// Yandex track ids currently in the local dislike playlist.
+    #[serde(default)]
+    pub disliked_track_ids: Vec<String>,
     #[serde(default)]
     pub http_port: Option<u16>,
     #[serde(default)]
     pub equalizer: EqualizerSettings,
+    #[serde(default)]
+    pub remember_last_played: bool,
 }
 
 pub const EQUALIZER_BAND_COUNT: usize = 10;

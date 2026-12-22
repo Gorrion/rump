@@ -1,8 +1,11 @@
-use super::*;
-use super::widgets::{paint_bold_button_text, paint_current_selected_fill, queue_follow_scroll_offset, show_current_row_list};
-use super::search::{track_matches_service};
+use super::dialogs::song_row_interaction;
+use super::search::track_matches_service;
 use super::text::{fit_song_row_text, is_current_track, song_tooltip};
-use super::dialogs::{song_row_interaction};
+use super::widgets::{
+    paint_bold_button_text, paint_current_selected_fill, queue_follow_scroll_offset,
+    show_current_row_list,
+};
+use super::*;
 
 impl RumpApp {
     pub(super) fn playlist_ui(&mut self, ui: &mut egui::Ui) {
@@ -357,14 +360,9 @@ impl RumpApp {
                                     font_size,
                                 );
                             }
-                            if song_row_interaction(
-                                ui,
-                                &row,
-                                selection,
-                                &scope,
-                                pos,
-                                |p| entries.get(p).map(|entry| entry.track.clone()),
-                            ) {
+                            if song_row_interaction(ui, &row, selection, &scope, pos, |p| {
+                                entries.get(p).map(|entry| entry.track.clone())
+                            }) {
                                 let tracks: Vec<Track> =
                                     entries.iter().map(|entry| entry.track.clone()).collect();
                                 send_cmd(

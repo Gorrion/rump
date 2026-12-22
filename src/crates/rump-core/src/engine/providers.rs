@@ -50,4 +50,36 @@ impl Inner {
             self.load_tracks(tracks, "liked")
         }
     }
+
+    pub(super) async fn start_disliked(&self, autoplay: bool) -> Result<()> {
+        let tracks = self.disliked_tracks().await?;
+        if tracks.is_empty() {
+            return Err(RumpError::NotFound("no disliked tracks found".into()));
+        }
+        if autoplay {
+            self.play_tracks(tracks, Some(0), Some("disliked".into()))
+                .await
+        } else {
+            self.load_tracks(tracks, "disliked")
+        }
+    }
+
+    async fn disliked_tracks(&self) -> Result<Vec<Track>> {
+        if self.yandex.is_configured() {
+            let tracks = self.yandex.fetch_disliked_tracks().await?;
+            let changed = {
+                let mut disliked = lock(&self.disliked);
+                let changed = disliked.replace_tracks(&tracks);
+                if changed && let Err(err) = disliked.save(&self.paths.disliked_tracks_path()) {
+                    tracing::warn!(error = %err, "failed to save disliked tracks");
+                }
+                changed
+            };
+            if changed {
+                self.emit_state();
+            }
+            return Ok(tracks);
+        }
+        Ok(lock(&self.disliked).tracks())
+    }
 }

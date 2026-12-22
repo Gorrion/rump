@@ -24,7 +24,7 @@ use crate::providers::yandex::auth::TokenSource;
 use crate::providers::yandex::browser_login;
 use crate::providers::yandex_track_id;
 use crate::providers::{LocalProvider, MY_WAVE_STATION, MusicProvider, TokenStore, YandexProvider};
-use crate::queue::Queue;
+use crate::queue::{Queue, ShuffleCursor};
 use crate::settings::Settings;
 
 const EVENT_BUFFER: usize = 512;
@@ -55,8 +55,26 @@ impl EngineOptions {
     }
 }
 
+/// User playlist backing the queue, so removals can be saved back to Yandex.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PlaylistOrigin {
+    uid: String,
+    kind: String,
+}
+
+impl PlaylistOrigin {
+    fn new(uid: &str, kind: &str) -> Self {
+        Self {
+            uid: uid.to_string(),
+            kind: kind.to_string(),
+        }
+    }
+}
+
 struct State {
     queue: Queue,
+    /// Playlist the queue was loaded from, if any.
+    queue_playlist: Option<PlaylistOrigin>,
     /// Playback list for views that play without touching the user queue
     /// (history, search). When `Some`, playback navigation uses this list.
     transient: Option<Queue>,
@@ -64,11 +82,15 @@ struct State {
     current: Option<Track>,
     volume: u8,
     repeat: RepeatMode,
+    shuffle: bool,
+    shuffle_cursor: ShuffleCursor,
     source: Option<String>,
     error: Option<String>,
     audio_backend: Option<String>,
     playback_id: u64,
     radio_generation: u64,
+    /// Position to start from when playing a restored, not-yet-loaded track.
+    resume_ms: Option<u64>,
 }
 
 impl State {
@@ -78,6 +100,43 @@ impl State {
 
     fn active_list_mut(&mut self) -> &mut Queue {
         self.transient.as_mut().unwrap_or(&mut self.queue)
+    }
+
+    fn reset_shuffle_for_active(&mut self) {
+        if !self.shuffle {
+            return;
+        }
+        let len = self.active_list().len();
+        let current = self.active_list().current_index();
+        self.shuffle_cursor.reset(len, current);
+    }
+
+    fn sync_shuffle_current(&mut self, index: usize) {
+        if !self.shuffle {
+            return;
+        }
+        let len = self.active_list().len();
+        self.shuffle_cursor.sync_current(len, index);
+    }
+
+    fn next_index(&mut self, wrap: bool) -> Option<usize> {
+        if self.shuffle {
+            let len = self.active_list().len();
+            let current = self.active_list().current_index();
+            self.shuffle_cursor.next_index(len, current, wrap)
+        } else {
+            self.active_list().next_index(wrap)
+        }
+    }
+
+    fn previous_index(&mut self, wrap: bool) -> Option<usize> {
+        if self.shuffle {
+            let len = self.active_list().len();
+            let current = self.active_list().current_index();
+            self.shuffle_cursor.previous_index(len, current, wrap)
+        } else {
+            self.active_list().previous_index(wrap)
+        }
     }
 }
 
@@ -121,7 +180,9 @@ mod playback;
 mod providers;
 mod queue;
 mod radio;
+mod session;
 mod state;
+use session::SavedPlayback;
 #[cfg(test)]
 mod tests;
 
@@ -129,6 +190,11 @@ impl Engine {
     pub async fn new(options: EngineOptions) -> Result<Self> {
         options.paths.ensure_dirs()?;
         let settings = Settings::load_from(&options.paths);
+        let saved_playback = if settings.remember_last_played {
+            SavedPlayback::load(&options.paths.last_playback_path())
+        } else {
+            None
+        };
         let history = History::load(&options.paths.history_path());
         let disliked = DislikedTracks::load(&options.paths.disliked_tracks_path());
         let local = Arc::new(LocalProvider::new(settings.music_dirs.clone()));
@@ -169,21 +235,30 @@ impl Engine {
         });
         let (events, _) = broadcast::channel(EVENT_BUFFER);
 
+        let mut state = State {
+            queue: Queue::new(),
+            queue_playlist: None,
+            transient: None,
+            status: PlaybackStatus::Stopped,
+            current: None,
+            volume,
+            repeat: RepeatMode::Off,
+            shuffle: false,
+            shuffle_cursor: ShuffleCursor::new(),
+            source: None,
+            error: None,
+            audio_backend: None,
+            playback_id: 0,
+            radio_generation: 0,
+            resume_ms: None,
+        };
+        if let Some(position) = saved_playback.and_then(|saved| saved.restore_into(&mut state)) {
+            progress.set_position(position);
+        }
+
         let inner = Arc::new(Inner {
             paths: options.paths,
-            state: Mutex::new(State {
-                queue: Queue::new(),
-                transient: None,
-                status: PlaybackStatus::Stopped,
-                current: None,
-                volume,
-                repeat: RepeatMode::Off,
-                source: None,
-                error: None,
-                audio_backend: None,
-                playback_id: 0,
-                radio_generation: 0,
-            }),
+            state: Mutex::new(state),
             settings: Mutex::new(settings),
             history: Mutex::new(history),
             disliked: Mutex::new(disliked),
@@ -345,8 +420,37 @@ impl Engine {
         Ok(())
     }
 
+    pub fn remember_last_played(&self) -> bool {
+        lock(&self.inner.settings).remember_last_played
+    }
+
+    pub fn set_remember_last_played(&self, enabled: bool) -> Result<()> {
+        let changed = {
+            let mut settings = lock(&self.inner.settings);
+            if settings.remember_last_played == enabled {
+                false
+            } else {
+                settings.remember_last_played = enabled;
+                settings.save_to(&self.inner.paths)?;
+                true
+            }
+        };
+        if !enabled {
+            let _ = std::fs::remove_file(self.inner.paths.last_playback_path());
+        }
+        if changed {
+            self.inner.emit_state();
+        }
+        Ok(())
+    }
+
     pub fn set_repeat(&self, mode: RepeatMode) -> Result<()> {
         self.inner.set_repeat(mode);
+        Ok(())
+    }
+
+    pub fn set_shuffle(&self, enabled: bool) -> Result<()> {
+        self.inner.set_shuffle(enabled);
         Ok(())
     }
 
@@ -430,6 +534,14 @@ impl Engine {
 
     pub async fn load_liked(&self) -> Result<()> {
         self.inner.start_liked(false).await
+    }
+
+    pub async fn disliked(&self) -> Result<()> {
+        self.inner.start_disliked(true).await
+    }
+
+    pub async fn load_disliked(&self) -> Result<()> {
+        self.inner.start_disliked(false).await
     }
 
     pub async fn mywave(&self) -> Result<()> {
@@ -517,13 +629,13 @@ impl Engine {
     pub async fn playlist(&self, uid: &str, kind: &str) -> Result<()> {
         let tracks = self.inner.playlist_tracks(uid, kind).await?;
         self.inner
-            .play_tracks(tracks, Some(0), Some("playlist".into()))
+            .play_playlist_tracks(tracks, Some(0), uid, kind)
             .await
     }
 
     pub async fn load_playlist(&self, uid: &str, kind: &str) -> Result<()> {
         let tracks = self.inner.playlist_tracks(uid, kind).await?;
-        self.inner.load_tracks(tracks, "playlist")
+        self.inner.load_playlist_tracks(tracks, uid, kind)
     }
 
     pub async fn chart(&self, chart_type: &str) -> Result<()> {
@@ -635,8 +747,91 @@ impl Engine {
         let track = track.ok_or_else(|| RumpError::Invalid("no current track".into()))?;
         self.inner.yandex.dislike(&track).await?;
         self.inner.remember_dislike(&track);
+        self.inner.emit_state();
         self.inner.emit_message(MessageLevel::Info, "Dislike sent");
         Ok(())
+    }
+
+    /// Removes Yandex tracks from the dislike playlist, locally and on Yandex.
+    pub async fn remove_disliked(&self, tracks: &[Track]) -> Result<usize> {
+        if tracks.is_empty() {
+            return Err(RumpError::Invalid("no tracks to remove".into()));
+        }
+        let ids: Vec<String> = {
+            let disliked = lock(&self.inner.disliked);
+            let mut ids: Vec<String> = Vec::new();
+            for id in tracks.iter().filter_map(yandex_id_of) {
+                if disliked.contains(&id) && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            ids
+        };
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        if self.inner.yandex.is_configured() {
+            self.inner.yandex.remove_disliked_tracks(&ids).await?;
+        }
+        let mut removed_ids = Vec::new();
+        let mut removed = 0usize;
+        {
+            let mut disliked = lock(&self.inner.disliked);
+            for id in &ids {
+                if disliked.remove(id) {
+                    removed += 1;
+                    removed_ids.push(id.clone());
+                }
+            }
+            if removed > 0
+                && let Err(err) = disliked.save(&self.inner.paths.disliked_tracks_path())
+            {
+                tracing::warn!(error = %err, "failed to save disliked tracks");
+            }
+        }
+        if removed == 0 {
+            return Ok(0);
+        }
+        let mut dropped_current = false;
+        let mut queue_changed = false;
+        {
+            let mut state = lock(&self.inner.state);
+            if state.source.as_deref() == Some("disliked") {
+                for index in (0..state.queue.len()).rev() {
+                    let matches = state
+                        .queue
+                        .track(index)
+                        .and_then(yandex_id_of)
+                        .is_some_and(|id| removed_ids.iter().any(|removed| *removed == id));
+                    if !matches {
+                        continue;
+                    }
+                    let was_current = state.queue.current_index() == Some(index);
+                    let old_len = state.queue.len();
+                    if state.queue.remove(index).is_ok() {
+                        queue_changed = true;
+                        dropped_current |= was_current;
+                        if state.transient.is_none() && state.shuffle {
+                            state.shuffle_cursor.on_remove(old_len, index);
+                        }
+                    }
+                }
+            }
+        }
+        if dropped_current {
+            self.inner.stop().await;
+        }
+        if queue_changed {
+            self.inner.emit_queue();
+        }
+        self.inner.emit_state();
+        let message = if removed == 1 {
+            "Removed from dislike playlist".to_string()
+        } else {
+            format!("Removed {removed} tracks from dislike playlist")
+        };
+        self.inner.emit_message(MessageLevel::Info, message);
+        Ok(removed)
     }
 
     pub async fn clear_history(&self) -> Result<()> {
@@ -770,6 +965,7 @@ impl Engine {
     }
 
     pub async fn shutdown(&self) {
+        self.inner.persist_last_playback();
         self.inner.send(AudioCommand::Shutdown);
         if let Some(handle) = lock(&self.inner.login_task).take() {
             handle.abort();
@@ -789,7 +985,6 @@ impl Engine {
         }
     }
 }
-
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -817,4 +1012,3 @@ fn yandex_id_of(track: &Track) -> Option<String> {
         _ => None,
     }
 }
-

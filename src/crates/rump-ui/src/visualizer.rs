@@ -1,8 +1,12 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Rect, Shape, pos2, vec2};
 use rump_core::VizFrame;
 use serde::{Deserialize, Serialize};
+
+#[allow(unsafe_code)]
+mod milkdrop_gpu;
+use milkdrop_gpu::{GpuFrame, MilkdropGpu};
 
 /// Number of meter columns in the Winamp-style visualizer.
 pub const VIZ_COLUMNS: usize = 75;
@@ -13,6 +17,13 @@ const PEAK_BASE_VELOCITY: f32 = 3.0 / (256.0 * (VIZ_ROWS - 1) as f32);
 const TAU: f32 = std::f32::consts::TAU;
 /// Internal render height (rows) for the Milkdrop-style feedback visualizer.
 const MILK_RENDER_HEIGHT: usize = 56;
+
+/// Default frame rate for the compact visualizer widget.
+pub const DEFAULT_VIZ_FPS_WIDGET: u32 = 12;
+/// Default frame rate for the detached visualizer window.
+pub const DEFAULT_VIZ_FPS_WINDOW: u32 = 60;
+const MIN_VIZ_FPS: u32 = 1;
+const MAX_VIZ_FPS: u32 = 144;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,12 +65,37 @@ pub enum MilkPreset {
     Vortex,
     Kaleido,
     Static,
+    Reaction,
+    Ooze,
+    Tides,
+    Pond,
+    Curve,
+    Drag,
+    Orbs,
+    Glow,
+    Matrix,
+    Fractal,
     #[default]
     Random,
 }
 
 impl MilkPreset {
-    pub const ALL: [Self; 4] = [Self::Plasma, Self::Vortex, Self::Kaleido, Self::Static];
+    pub const ALL: [Self; 14] = [
+        Self::Plasma,
+        Self::Vortex,
+        Self::Kaleido,
+        Self::Static,
+        Self::Reaction,
+        Self::Ooze,
+        Self::Tides,
+        Self::Pond,
+        Self::Curve,
+        Self::Drag,
+        Self::Orbs,
+        Self::Glow,
+        Self::Matrix,
+        Self::Fractal,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -67,6 +103,16 @@ impl MilkPreset {
             Self::Vortex => "Vortex",
             Self::Kaleido => "Kaleido",
             Self::Static => "Static",
+            Self::Reaction => "Reaction",
+            Self::Ooze => "Ooze",
+            Self::Tides => "Tides",
+            Self::Pond => "Pond",
+            Self::Curve => "Curve",
+            Self::Drag => "Drag",
+            Self::Orbs => "Orbs",
+            Self::Glow => "Glow",
+            Self::Matrix => "Matrix",
+            Self::Fractal => "Fractal",
             Self::Random => "Random",
         }
     }
@@ -77,6 +123,16 @@ impl MilkPreset {
             Self::Vortex => "Spinning tunnel of pulsing rings",
             Self::Kaleido => "Mirrored waveform rays",
             Self::Static => "Glitchy pixel noise and interference",
+            Self::Reaction => "Spreading chemical spots and veins",
+            Self::Ooze => "Melting neon drips sliding down",
+            Self::Tides => "Dark rolling fluid waves",
+            Self::Pond => "Rippling rings on an alien pond",
+            Self::Curve => "Bent curved-space grid warp",
+            Self::Drag => "Smearing streaks dragged sideways",
+            Self::Orbs => "Bouncing glowing neon spheres",
+            Self::Glow => "Swinging neon glowsticks",
+            Self::Matrix => "Falling columns of digital rain",
+            Self::Fractal => "Glowing escape-time fractal filaments",
             Self::Random => "New random preset on every new track",
         }
     }
@@ -201,14 +257,15 @@ impl MilkPaletteId {
 
     /// Linearly interpolated color for a cyclic phase in `0..1`.
     fn sample(self, phase: f32) -> [f32; 3] {
-        let p = phase.rem_euclid(1.0);
+        let p = phase - (phase as i64) as f32;
+        let p = if p < 0.0 { p + 1.0 } else { p };
         if matches!(self, Self::Rainbow) {
             return hsv_to_rgb(p, 0.82, 1.0);
         }
         let stops = self.stops();
         let last = stops.len() - 1;
         let scaled = p * last as f32;
-        let index = (scaled.floor() as usize).min(last - 1);
+        let index = (scaled as usize).min(last - 1);
         let frac = scaled - index as f32;
         let a = stops[index];
         let b = stops[index + 1];
@@ -218,17 +275,16 @@ impl MilkPaletteId {
             a[2] + (b[2] - a[2]) * frac,
         ]
     }
-
 }
 
 fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
     let h6 = h * 6.0;
-    let sector = h6.floor();
-    let frac = h6 - sector;
+    let sector = h6 as i32;
+    let frac = h6 - sector as f32;
     let p = v * (1.0 - s);
     let q = v * (1.0 - s * frac);
     let t = v * (1.0 - s * (1.0 - frac));
-    match (sector as i32).rem_euclid(6) {
+    match sector.rem_euclid(6) {
         0 => [v, t, p],
         1 => [q, v, p],
         2 => [p, v, t],
@@ -450,9 +506,7 @@ impl VizPaletteId {
     }
 
     pub fn palette(self) -> &'static VizPalette {
-        let index = self
-            .concrete_index()
-            .unwrap_or(0);
+        let index = self.concrete_index().unwrap_or(0);
         &PALETTES[index]
     }
 
@@ -732,6 +786,23 @@ pub struct VisualizerSettings {
     pub peak_falloff: VizFalloff,
     pub milk_preset: MilkPreset,
     pub milk_palette: MilkPaletteId,
+    pub fps_widget: u32,
+    pub fps_window: u32,
+}
+
+fn fps_interval(fps: u32) -> Duration {
+    let fps = fps.clamp(MIN_VIZ_FPS, MAX_VIZ_FPS);
+    Duration::from_secs_f32(1.0 / fps as f32)
+}
+
+impl VisualizerSettings {
+    pub fn widget_frame_interval(&self) -> Duration {
+        fps_interval(self.fps_widget)
+    }
+
+    pub fn window_frame_interval(&self) -> Duration {
+        fps_interval(self.fps_window)
+    }
 }
 
 impl Default for VisualizerSettings {
@@ -748,6 +819,8 @@ impl Default for VisualizerSettings {
             peak_falloff: VizFalloff::Slow,
             milk_preset: MilkPreset::Random,
             milk_palette: MilkPaletteId::Random,
+            fps_widget: DEFAULT_VIZ_FPS_WIDGET,
+            fps_window: DEFAULT_VIZ_FPS_WINDOW,
         }
     }
 }
@@ -957,7 +1030,7 @@ impl VisualizerRuntime {
             None => 1.0 / 60.0,
         };
         self.last_tick = Some(now);
-        let dt = dt.clamp(0.001, 0.05);
+        let dt = dt.clamp(0.001, 0.1);
 
         resample(&frame.bands, &mut self.samples);
         let wide = matches!(settings.bandwidth, VizBandwidth::Wide);
@@ -973,12 +1046,7 @@ impl VisualizerRuntime {
         let peak_rate = settings.peak_falloff.peak_accel();
         let frames = dt * 60.0;
         for x in 0..VIZ_COLUMNS {
-            let target = (if wide {
-                self.wide[x]
-            } else {
-                self.samples[x]
-            })
-            .clamp(0.0, 1.0);
+            let target = (if wide { self.wide[x] } else { self.samples[x] }).clamp(0.0, 1.0);
             let current = self.bars[x];
             // Classic Winamp behavior: snap up immediately, fall at a fixed rate.
             let next = if target >= current {
@@ -1021,9 +1089,9 @@ struct MilkdropRuntime {
     height: usize,
     front: Vec<f32>,
     back: Vec<f32>,
-    rgba: Vec<u8>,
     texture: Option<egui::TextureHandle>,
     last_tick: Option<Instant>,
+    last_present: Option<Instant>,
     time: f32,
     bass: f32,
     mid: f32,
@@ -1034,8 +1102,9 @@ struct MilkdropRuntime {
     beat_cooldown: f32,
     wave: Vec<f32>,
     bands: Vec<f32>,
-    last_preset: Option<MilkPreset>,
+    last_look: Option<(MilkPreset, MilkPaletteId)>,
     frame_index: u64,
+    gpu: MilkdropGpu,
 }
 
 impl Default for MilkdropRuntime {
@@ -1045,9 +1114,9 @@ impl Default for MilkdropRuntime {
             height: 0,
             front: Vec::new(),
             back: Vec::new(),
-            rgba: Vec::new(),
             texture: None,
             last_tick: None,
+            last_present: None,
             time: 0.0,
             bass: 0.0,
             mid: 0.0,
@@ -1058,8 +1127,9 @@ impl Default for MilkdropRuntime {
             beat_cooldown: 0.0,
             wave: Vec::new(),
             bands: Vec::new(),
-            last_preset: None,
+            last_look: None,
             frame_index: 0,
+            gpu: MilkdropGpu::default(),
         }
     }
 }
@@ -1086,12 +1156,13 @@ impl MilkFrame<'_> {
         if self.wave.is_empty() {
             return 0.0;
         }
-        let index = (t01.clamp(0.0, 1.0) * (self.wave.len() - 1) as f32).round() as usize;
-        self.wave[index.min(self.wave.len() - 1)]
+        let position = t01.clamp(0.0, 1.0) * (self.wave.len() - 1) as f32;
+        let index = ((position + 0.5) as usize).min(self.wave.len() - 1);
+        self.wave[index]
     }
 
-    /// Nearest-neighbor sample of the previous frame at aspect-corrected
-    /// coordinates (`px` in `-aspect..aspect`, `py` in `-1..1`).
+    /// Bilinear sample of the previous frame at aspect-corrected coordinates
+    /// (`px` in `-aspect..aspect`, `py` in `-1..1`).
     #[inline]
     fn sample(&self, src: &[f32], px: f32, py: f32) -> [f32; 3] {
         let u = px / (2.0 * self.aspect) + 0.5;
@@ -1099,10 +1170,26 @@ impl MilkFrame<'_> {
         if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
             return [0.0; 3];
         }
-        let x = ((u * self.w as f32) as usize).min(self.w - 1);
-        let y = ((v * self.h as f32) as usize).min(self.h - 1);
-        let index = (y * self.w + x) * 3;
-        [src[index], src[index + 1], src[index + 2]]
+        let fx = (u * self.w as f32 - 0.5).max(0.0);
+        let fy = (v * self.h as f32 - 0.5).max(0.0);
+        let x0 = (fx as usize).min(self.w - 1);
+        let y0 = (fy as usize).min(self.h - 1);
+        let x1 = (x0 + 1).min(self.w - 1);
+        let y1 = (y0 + 1).min(self.h - 1);
+        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+        let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+        let top = (y0 * self.w + x0) * 3;
+        let top_right = (y0 * self.w + x1) * 3;
+        let bottom = (y1 * self.w + x0) * 3;
+        let bottom_right = (y1 * self.w + x1) * 3;
+        let mut out = [0.0; 3];
+        for channel in 0..3 {
+            let top_value = src[top + channel] * (1.0 - tx) + src[top_right + channel] * tx;
+            let bottom_value =
+                src[bottom + channel] * (1.0 - tx) + src[bottom_right + channel] * tx;
+            out[channel] = top_value * (1.0 - ty) + bottom_value * ty;
+        }
+        out
     }
 }
 
@@ -1120,7 +1207,7 @@ impl MilkdropRuntime {
             None => 1.0 / 30.0,
         };
         self.last_tick = Some(now);
-        let dt = dt.clamp(0.001, 0.05);
+        let dt = dt.clamp(0.001, 0.1);
         self.time += dt;
         self.frame_index = self.frame_index.wrapping_add(1);
 
@@ -1129,10 +1216,10 @@ impl MilkdropRuntime {
             self.height = height;
             self.front = vec![0.0; width * height * 3];
             self.back = vec![0.0; width * height * 3];
-            self.rgba = vec![0; width * height * 4];
         }
-        if self.last_preset != Some(settings.milk_preset) {
-            self.last_preset = Some(settings.milk_preset);
+        let look = (settings.milk_preset, settings.milk_palette);
+        if self.last_look != Some(look) {
+            self.last_look = Some(look);
             self.front.fill(0.0);
             self.back.fill(0.0);
         }
@@ -1200,38 +1287,58 @@ impl MilkdropRuntime {
             MilkPreset::Vortex => render_vortex(&self.front, &mut self.back, &milk_frame),
             MilkPreset::Kaleido => render_kaleido(&self.front, &mut self.back, &milk_frame),
             MilkPreset::Static => render_static(&self.front, &mut self.back, &milk_frame),
+            MilkPreset::Reaction => render_reaction(&self.front, &mut self.back, &milk_frame),
+            MilkPreset::Ooze => render_ooze(&self.front, &mut self.back, &milk_frame),
+            MilkPreset::Tides => render_tides(&self.front, &mut self.back, &milk_frame),
+            MilkPreset::Pond => render_pond(&self.front, &mut self.back, &milk_frame),
+            MilkPreset::Curve => render_curve(&self.front, &mut self.back, &milk_frame),
+            MilkPreset::Drag => render_drag(&self.front, &mut self.back, &milk_frame),
+            MilkPreset::Orbs => render_orbs(&self.front, &mut self.back, &milk_frame),
+            MilkPreset::Glow => render_glow(&self.front, &mut self.back, &milk_frame),
+            MilkPreset::Matrix => render_matrix(&self.front, &mut self.back, &milk_frame),
+            MilkPreset::Fractal => render_fractal(&self.front, &mut self.back, &milk_frame),
             MilkPreset::Random => render_plasma(&self.front, &mut self.back, &milk_frame),
         }
         std::mem::swap(&mut self.front, &mut self.back);
     }
 
     fn present(&mut self, ctx: &egui::Context) -> egui::TextureId {
-        let tone = |value: f32| {
-            let value = value.max(0.0);
-            ((value * 1.3) / (1.0 + value * 0.85)).clamp(0.0, 1.0)
-        };
-        for index in 0..self.width * self.height {
-            let src = index * 3;
-            let dst = index * 4;
-            self.rgba[dst] = (tone(self.front[src]) * 255.0) as u8;
-            self.rgba[dst + 1] = (tone(self.front[src + 1]) * 255.0) as u8;
-            self.rgba[dst + 2] = (tone(self.front[src + 2]) * 255.0) as u8;
-            self.rgba[dst + 3] = 255;
+        let lut = tone_lut();
+        let mut pixels = Vec::with_capacity(self.width * self.height);
+        for rgb in self.front.chunks_exact(3) {
+            pixels.push(Color32::from_rgb(
+                tone_u8(lut, rgb[0]),
+                tone_u8(lut, rgb[1]),
+                tone_u8(lut, rgb[2]),
+            ));
         }
-        let image =
-            egui::ColorImage::from_rgba_unmultiplied([self.width, self.height], &self.rgba);
+        let image = egui::ColorImage::new([self.width, self.height], pixels);
         if let Some(texture) = &mut self.texture {
             texture.set(image, egui::TextureOptions::LINEAR);
             texture.id()
         } else {
-            let texture = ctx.load_texture(
-                "milkdrop-visualizer",
-                image,
-                egui::TextureOptions::LINEAR,
-            );
+            let texture =
+                ctx.load_texture("milkdrop-visualizer", image, egui::TextureOptions::LINEAR);
             let id = texture.id();
             self.texture = Some(texture);
             id
+        }
+    }
+
+    fn gpu_frame(&self, settings: &VisualizerSettings, dt: f32) -> GpuFrame {
+        GpuFrame {
+            preset: settings.milk_preset,
+            palette: settings.milk_palette,
+            time: self.time,
+            dt,
+            bass: self.bass,
+            mid: self.mid,
+            treble: self.treble,
+            level: self.level,
+            beat: self.beat,
+            frame_index: self.frame_index,
+            wave: self.wave.clone(),
+            bands: self.bands.clone(),
         }
     }
 
@@ -1239,6 +1346,67 @@ impl MilkdropRuntime {
     fn luminance_sum(&self) -> f32 {
         self.front.iter().sum()
     }
+}
+
+const TONE_SCALE: f32 = 256.0;
+const TONE_MAX: f32 = 6.0;
+const TONE_LUT_LEN: usize = (TONE_MAX * TONE_SCALE) as usize + 1;
+
+fn tone_lut() -> &'static [u8; TONE_LUT_LEN] {
+    static LUT: std::sync::OnceLock<[u8; TONE_LUT_LEN]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = [0u8; TONE_LUT_LEN];
+        for (index, slot) in lut.iter_mut().enumerate() {
+            let value = index as f32 / TONE_SCALE;
+            *slot = (((value * 1.3) / (1.0 + value * 0.85)).clamp(0.0, 1.0) * 255.0) as u8;
+        }
+        lut
+    })
+}
+
+#[inline]
+fn tone_u8(lut: &[u8; TONE_LUT_LEN], value: f32) -> u8 {
+    let index = (value.clamp(0.0, TONE_MAX) * TONE_SCALE) as usize;
+    lut[index.min(TONE_LUT_LEN - 1)]
+}
+
+#[inline]
+fn fast_sin(x: f32) -> f32 {
+    const PI: f32 = std::f32::consts::PI;
+    const INV_PI: f32 = std::f32::consts::FRAC_1_PI;
+    let k = (x * INV_PI) as i64;
+    let p = x - k as f32 * PI;
+    let p2 = p * p;
+    let s = p
+        * (1.0
+            + p2 * (-1.0 / 6.0
+                + p2 * (1.0 / 120.0
+                    + p2 * (-1.0 / 5040.0 + p2 * (1.0 / 362880.0 + p2 * (-1.0 / 39916800.0))))));
+    if k & 1 != 0 { -s } else { s }
+}
+
+#[inline]
+fn fast_cos(x: f32) -> f32 {
+    fast_sin(x + std::f32::consts::FRAC_PI_2)
+}
+
+#[inline]
+fn fast_exp_neg(x: f32) -> f32 {
+    let x = x.clamp(0.0, 12.0);
+    1.0 / (1.0 + x * (1.0 + x * (0.5 + x * (0.166_666_67 + x * 0.041_666_668))))
+}
+
+#[inline]
+fn fast_atan2(y: f32, x: f32) -> f32 {
+    const PI: f32 = std::f32::consts::PI;
+    let abs_y = y.abs() + 1e-6;
+    let (r, base) = if x >= 0.0 {
+        ((x - abs_y) / (x + abs_y), PI * 0.25)
+    } else {
+        ((x + abs_y) / (abs_y - x), PI * 0.75)
+    };
+    let angle = base + r * (0.1963 * r * r - 0.9817);
+    if y < 0.0 { -angle } else { angle }
 }
 
 fn band_average(bands: &[f32], lo: f32, hi: f32) -> f32 {
@@ -1266,6 +1434,48 @@ fn hash01(x: u32, y: u32) -> f32 {
     (h & 0x00ff_ffff) as f32 / 16_777_216.0
 }
 
+#[inline]
+fn frac(value: f32) -> f32 {
+    value - value.floor()
+}
+
+#[inline]
+fn tri_wave(value: f32) -> f32 {
+    1.0 - (frac(value) * 2.0 - 1.0).abs()
+}
+
+fn render_rows(
+    f: &MilkFrame,
+    back: &mut [f32],
+    row_fn: impl Fn(&MilkFrame, usize, &mut [f32]) + Sync,
+) {
+    let stride = f.w * 3;
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    if f.w * f.h < 24_000 || threads <= 1 {
+        for (y, row) in back.chunks_mut(stride).enumerate() {
+            row_fn(f, y, row);
+        }
+        return;
+    }
+    let rows_per_chunk = f.h.div_ceil(threads);
+    std::thread::scope(|scope| {
+        let mut start = 0;
+        for chunk in back.chunks_mut(rows_per_chunk * stride) {
+            let row_start = start;
+            let row_fn = &row_fn;
+            scope.spawn(move || {
+                for (offset, row) in chunk.chunks_mut(stride).enumerate() {
+                    row_fn(f, row_start + offset, row);
+                }
+            });
+            start += rows_per_chunk;
+        }
+    });
+}
+
 fn render_plasma(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let t = f.time;
     let decay = (-f.dt * 1.15).exp();
@@ -1274,33 +1484,33 @@ fn render_plasma(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let (sin_a, cos_a) = angle.sin_cos();
     let warp = 0.07 + f.bass * 0.10;
     let boost = 0.5 + f.level * 1.5 + f.beat * 0.9;
-    for y in 0..f.h {
+    render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
         for x in 0..f.w {
             let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
             let rx = px * cos_a + py * sin_a;
             let ry = -px * sin_a + py * cos_a;
-            let sx = rx * zoom + (ry * 3.1 + t * 0.9).sin() * warp;
-            let sy = ry * zoom + (rx * 2.7 - t * 0.7).sin() * warp;
+            let sx = rx * zoom + fast_sin(ry * 3.1 + t * 0.9) * warp;
+            let sy = ry * zoom + fast_sin(rx * 2.7 - t * 0.7) * warp;
             let prev = f.sample(front, sx, sy);
 
             let r = (px * px + py * py).sqrt();
-            let field = ((px * 2.15 + t * 0.75).sin()
-                + (py * 1.95 - t * 0.62).sin()
-                + ((px + py) * 1.55 + t * 0.48).sin()
-                + (r * 2.7 - t * 1.5 + f.bass * 2.2).sin())
+            let field = (fast_sin(px * 2.15 + t * 0.75)
+                + fast_sin(py * 1.95 - t * 0.62)
+                + fast_sin((px + py) * 1.55 + t * 0.48)
+                + fast_sin(r * 2.7 - t * 1.5 + f.bass * 2.2))
                 * 0.25
                 + 0.5;
             let blobs = smoothstep(0.5, 0.86, field);
-            let center = (-r * r * 1.6).exp() * (0.22 + f.bass * 0.9 + f.beat * 0.85);
+            let center = fast_exp_neg(r * r * 1.6) * (0.22 + f.bass * 0.9 + f.beat * 0.85);
             let intensity = (blobs * 0.58 + center) * boost * 0.17;
             let emit = f.palette.sample(field * 0.62 + t * 0.045 + f.bass * 0.12);
-            let index = (y * f.w + x) * 3;
-            back[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
-            back[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
-            back[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
+            let index = x * 3;
+            row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
+            row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
+            row[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
         }
-    }
+    });
 }
 
 fn render_vortex(front: &[f32], back: &mut [f32], f: &MilkFrame) {
@@ -1309,34 +1519,35 @@ fn render_vortex(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let zoom = (-f.dt * (0.15 + f.bass * 0.35)).exp();
     let spin = f.dt * (0.4 + f.treble * 1.1);
     let boost = 0.5 + f.level * 1.5 + f.beat;
-    for y in 0..f.h {
+    render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
         for x in 0..f.w {
             let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
             let r2 = px * px + py * py;
             let r = r2.sqrt();
-            let a = py.atan2(px);
+            let a = fast_atan2(py, px);
             let twist = spin + r * f.dt * 0.35;
-            let (sin_a, cos_a) = twist.sin_cos();
+            let (sin_a, cos_a) = (fast_sin(twist), fast_cos(twist));
             let sx = (px * cos_a + py * sin_a) * zoom;
             let sy = (-px * sin_a + py * cos_a) * zoom;
             let prev = f.sample(front, sx, sy);
 
             let spoke_gate = smoothstep(0.04, 0.2, r);
             let spiral = a * 3.0 * spoke_gate;
-            let ring =
-                ((r * 11.0 + spiral - t * 4.5 + f.bass * 2.0).sin() * 0.5 + 0.5).powi(8);
-            let spokes = ((a * 6.0 + r * 2.5 + t * 1.2).sin() * 0.5 + 0.5).powi(2) * spoke_gate;
-            let center = (-r2 * 6.0).exp() * (f.beat * 1.2 + f.bass * 0.5);
+            let ring = (fast_sin(r * 11.0 + spiral - t * 4.5 + f.bass * 2.0) * 0.5 + 0.5).powi(8);
+            let spokes = (fast_sin(a * 6.0 + r * 2.5 + t * 1.2) * 0.5 + 0.5).powi(2) * spoke_gate;
+            let center = fast_exp_neg(r2 * 6.0) * (f.beat * 1.2 + f.bass * 0.5);
             let depth = 1.0 / (1.0 + r2 * 0.2);
             let intensity = (ring * (0.55 + spokes * 0.45) + center) * boost * 0.3 * depth;
-            let emit = f.palette.sample(r * 0.42 - t * 0.09 + a * 0.16 + f.bass * 0.18);
-            let index = (y * f.w + x) * 3;
-            back[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
-            back[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
-            back[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
+            let emit = f
+                .palette
+                .sample(r * 0.42 - t * 0.09 + a * 0.16 + f.bass * 0.18);
+            let index = x * 3;
+            row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
+            row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
+            row[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
         }
-    }
+    });
 }
 
 fn render_kaleido(front: &[f32], back: &mut [f32], f: &MilkFrame) {
@@ -1346,33 +1557,39 @@ fn render_kaleido(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let zoom = (-f.dt * (0.16 + f.bass * 0.5)).exp();
     let spin = t * 0.25;
     let boost = 0.5 + f.level * 1.5 + f.beat;
-    for y in 0..f.h {
+    render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
         for x in 0..f.w {
             let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
             let r = (px * px + py * py).sqrt();
-            let a = py.atan2(px);
-            let mut folded = a.rem_euclid(half * 2.0);
+            let a = fast_atan2(py, px);
+            let period = half * 2.0;
+            let mut folded = a - ((a * period.recip()) as i32) as f32 * period;
+            if folded < 0.0 {
+                folded += period;
+            }
             if folded > half {
                 folded = half * 2.0 - folded;
             }
             let sample_angle = folded + spin;
-            let sx = sample_angle.cos() * r * zoom;
-            let sy = sample_angle.sin() * r * zoom;
+            let sx = fast_cos(sample_angle) * r * zoom;
+            let sy = fast_sin(sample_angle) * r * zoom;
             let prev = f.sample(front, sx, sy);
 
             let t01 = (folded / half).clamp(0.0, 1.0);
             let wave = f.wave_at(t01).abs();
-            let rays = ((folded * 14.0 + t * 1.2).sin() * 0.5 + 0.5).powi(2);
-            let rings = ((r * 4.2 - t * 1.8).sin() * 0.5 + 0.5).powi(4);
+            let rays = (fast_sin(folded * 14.0 + t * 1.2) * 0.5 + 0.5).powi(2);
+            let rings = (fast_sin(r * 4.2 - t * 1.8) * 0.5 + 0.5).powi(4);
             let intensity = (rings * 0.45 + rays * (0.25 + wave * 1.1)) * boost * 0.15;
-            let emit = f.palette.sample(t01 * 0.55 + r * 0.3 + t * 0.055 + f.beat * 0.08);
-            let index = (y * f.w + x) * 3;
-            back[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
-            back[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
-            back[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
+            let emit = f
+                .palette
+                .sample(t01 * 0.55 + r * 0.3 + t * 0.055 + f.beat * 0.08);
+            let index = x * 3;
+            row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
+            row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
+            row[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
         }
-    }
+    });
 }
 
 fn render_static(front: &[f32], back: &mut [f32], f: &MilkFrame) {
@@ -1383,7 +1600,7 @@ fn render_static(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let global_shift = (hash01(frame_slot, 7) - 0.5) * 0.08;
     let decay = (-f.dt * 1.9).exp();
     let boost = 0.6 + f.beat * 0.8;
-    for y in 0..f.h {
+    render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
         let by = y / BLOCK;
         let row_jitter =
@@ -1408,16 +1625,436 @@ fn render_static(front: &[f32], back: &mut [f32], f: &MilkFrame) {
                 0.0
             };
             let wave = f.wave_at(x as f32 / f.w as f32).abs();
-            let wave_emit = if wave > 0.32 { (wave - 0.32) * 1.8 } else { 0.0 };
+            let wave_emit = if wave > 0.32 {
+                (wave - 0.32) * 1.8
+            } else {
+                0.0
+            };
             let intensity = (block_emit + wave_emit * 0.8) * 0.16;
             let emit = f.palette.sample(noise * 0.85 + wave * 0.15);
             let prev = f.sample(front, px + global_shift, py + row_jitter);
-            let index = (y * f.w + x) * 3;
-            back[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
-            back[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
-            back[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
+            let index = x * 3;
+            row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
+            row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
+            row[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
         }
-    }
+    });
+}
+
+fn render_reaction(front: &[f32], back: &mut [f32], f: &MilkFrame) {
+    let t = f.time;
+    let decay = (-f.dt * 0.85).exp();
+    let zoom = (-f.dt * (0.12 + f.bass * 0.35)).exp();
+    let boost = 0.4 + f.level * 1.0 + f.beat * 0.7;
+    let step = 2.0 / f.h as f32;
+    render_rows(f, back, move |f, y, row| {
+        let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
+        for x in 0..f.w {
+            let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
+            let qx = px * zoom;
+            let qy = py * zoom;
+            let c0 = f.sample(front, qx, qy);
+            let cx1 = f.sample(front, qx + step, qy);
+            let cx2 = f.sample(front, qx - step, qy);
+            let cy1 = f.sample(front, qx, qy + step);
+            let cy2 = f.sample(front, qx, qy - step);
+            let field = fast_sin(qx * 3.1 + fast_sin(qy * 2.3 + t * 0.4) * 1.4 + t * 0.3)
+                * fast_sin(qy * 3.7 - fast_sin(qx * 2.8 - t * 0.35) * 1.2 - t * 0.22);
+            let spots = smoothstep(0.35, 0.85, field + f.bass * 0.35);
+            let intensity = spots * boost * 0.13;
+            let emit = f.palette.sample(field * 0.5 + t * 0.04);
+            let index = x * 3;
+            for channel in 0..3 {
+                let blurred =
+                    (c0[channel] * 2.0 + cx1[channel] + cx2[channel] + cy1[channel] + cy2[channel])
+                        / 6.0;
+                row[index + channel] =
+                    (blurred * decay + emit[channel] * intensity).clamp(0.0, 6.0);
+            }
+        }
+    });
+}
+
+fn render_ooze(front: &[f32], back: &mut [f32], f: &MilkFrame) {
+    let t = f.time;
+    let decay = (-f.dt * 2.6).exp();
+    let boost = 0.4 + f.level * 1.0 + f.beat * 0.6;
+    let dt = f.dt;
+    render_rows(f, back, move |f, y, row| {
+        let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
+        for x in 0..f.w {
+            let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
+            let speed = (0.35 + 0.3 * fast_sin(px * 2.3 + t * 0.45)).max(0.05) + f.bass * 0.7;
+            let sx = px
+                + fast_sin(py * 4.0 + t * 0.6) * 0.06
+                + fast_sin(px * 3.6 + t * 0.7) * (0.08 + f.bass * 0.05);
+            let sy = py + dt * speed;
+            let prev = f.sample(front, sx, sy);
+
+            let stream =
+                (fast_sin(px * 6.0 + fast_sin(py * 2.4 + t * 0.5) * 0.9) * 0.5 + 0.5).powi(4);
+            let bead =
+                (fast_sin(py * 10.0 + t * 1.1 + fast_sin(px * 3.0) * 1.2) * 0.5 + 0.5).powi(12);
+            let wave = f
+                .wave_at((px / (2.0 * f.aspect) + 0.5).clamp(0.0, 1.0))
+                .abs();
+            let intensity =
+                (stream * 0.55 + bead * (0.6 + wave * 0.8) + wave * 0.15) * boost * 0.16;
+            let emit = f.palette.sample(py * 0.35 + px * 0.15 + t * 0.06);
+            let index = x * 3;
+            row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
+            row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
+            row[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
+        }
+    });
+}
+
+fn render_tides(front: &[f32], back: &mut [f32], f: &MilkFrame) {
+    let t = f.time;
+    let decay = (-f.dt * 1.35).exp();
+    let zoom = (-f.dt * 0.08).exp();
+    let boost = 0.35 + f.level * 1.0 + f.beat * 0.6;
+    render_rows(f, back, move |f, y, row| {
+        let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
+        for x in 0..f.w {
+            let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
+            let wave_x = fast_sin(px * 2.2 + t * 0.85) * (0.05 + f.bass * 0.08);
+            let wave_y = fast_sin(py * 3.1 - t * 0.7) * 0.04;
+            let prev = f.sample(front, (px + wave_y) * zoom, (py + wave_x) * zoom);
+
+            let field = fast_sin(px * 1.8 + fast_sin(py * 2.1 + t * 0.5) * 1.3 + t * 0.4) * 0.5
+                + fast_sin(py * 2.6 - t * 0.33 + px * 0.8) * 0.5;
+            let foam = smoothstep(0.55, 0.92, field * 0.5 + 0.5);
+            let crest = (field * 0.5 + 0.5).powi(6);
+            let wave = f
+                .wave_at((px / (2.0 * f.aspect) + 0.5).clamp(0.0, 1.0))
+                .abs();
+            let intensity = (foam * 0.7 + crest * 0.45 + wave * foam * 0.4) * boost * 0.14;
+            let emit = f.palette.sample(field * 0.3 + py * 0.12 + t * 0.035);
+            let index = x * 3;
+            row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
+            row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
+            row[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
+        }
+    });
+}
+
+fn render_pond(front: &[f32], back: &mut [f32], f: &MilkFrame) {
+    let t = f.time;
+    let decay = (-f.dt * 1.25).exp();
+    let zoom = (-f.dt * (0.10 + f.bass * 0.28)).exp();
+    let boost = 0.4 + f.level * 1.0 + f.beat * 0.6;
+    let cx = fast_sin(t * 0.5) * f.aspect * 0.35;
+    let cy = fast_cos(t * 0.37) * 0.35;
+    render_rows(f, back, move |f, y, row| {
+        let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
+        for x in 0..f.w {
+            let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
+            let dx = px - cx;
+            let dy = py - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let ripple = fast_sin(dist * 16.0 - t * 4.5 + f.bass * 2.5) * fast_exp_neg(dist * 1.2);
+            let bend = ripple * (0.035 + f.mid * 0.05) / (dist + 0.0001);
+            let prev = f.sample(front, px * zoom + dx * bend, py * zoom + dy * bend);
+
+            let rings =
+                (fast_sin(dist * 14.0 - t * 4.2) * 0.5 + 0.5).powi(8) * fast_exp_neg(dist * 0.9);
+            let blob = smoothstep(
+                0.45,
+                0.85,
+                fast_sin(px * 2.4 + t * 0.6) * fast_sin(py * 2.8 - t * 0.5) * 0.5 + 0.5,
+            );
+            let wave = f
+                .wave_at((px / (2.0 * f.aspect) + 0.5).clamp(0.0, 1.0))
+                .abs();
+            let intensity =
+                (rings * (0.65 + f.bass * 0.5) + blob * 0.22 + wave * blob * 0.2) * boost * 0.16;
+            let emit = f.palette.sample(dist * 0.28 - t * 0.05 + blob * 0.22);
+            let index = x * 3;
+            row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
+            row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
+            row[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
+        }
+    });
+}
+
+fn render_curve(front: &[f32], back: &mut [f32], f: &MilkFrame) {
+    let t = f.time;
+    let decay = (-f.dt * 1.0).exp();
+    let boost = 0.4 + f.level * 1.0 + f.beat * 0.6;
+    let dt = f.dt;
+    render_rows(f, back, move |f, y, row| {
+        let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
+        for x in 0..f.w {
+            let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
+            let r2 = px * px + py * py;
+            let r = r2.sqrt() + 0.0001;
+            let twist = dt * (0.25 + f.mid * 0.7) * (0.35 + r * 0.65);
+            let (sin_a, cos_a) = (fast_sin(twist), fast_cos(twist));
+            let rx = px * cos_a + py * sin_a;
+            let ry = -px * sin_a + py * cos_a;
+            let lens = 1.0 / (1.0 + r2 * (0.30 + f.bass * 0.25));
+            let zoom = (-dt * (0.08 + f.bass * 0.25)).exp();
+            let bend = zoom * (0.85 + 0.25 * lens);
+            let prev = f.sample(front, rx * bend, ry * bend);
+
+            let angle = fast_atan2(py, px);
+            let sweep = fast_sin(r * 9.0 - t * 1.3 + angle * 2.0) * 0.5 + 0.5;
+            let rings = sweep.powi(10);
+            let grid = (fast_sin(px * 4.0 + t * 0.4) * fast_sin(py * 4.0 - t * 0.3))
+                .clamp(0.0, 1.0)
+                .powi(4);
+            let intensity = (rings * 0.7 + grid * 0.5) * boost * 0.15;
+            let emit = f.palette.sample(r * 0.3 + angle * 0.08 + t * 0.04);
+            let index = x * 3;
+            row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
+            row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
+            row[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
+        }
+    });
+}
+
+fn render_drag(front: &[f32], back: &mut [f32], f: &MilkFrame) {
+    let t = f.time;
+    let decay = (-f.dt * 2.2).exp();
+    let boost = 0.4 + f.level * 1.0 + f.beat * 0.6;
+    let dt = f.dt;
+    render_rows(f, back, move |f, y, row| {
+        let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
+        for x in 0..f.w {
+            let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
+            let row_speed =
+                (0.35 + 0.55 * fast_sin(py * 5.0 + t * 0.6 + fast_sin(px * 1.5) * 0.8)).max(0.05);
+            let sx = px + dt * row_speed * (1.2 + f.bass * 1.3);
+            let prev = f.sample(front, sx, py);
+
+            let wave = f
+                .wave_at((px / (2.0 * f.aspect) + 0.5).clamp(0.0, 1.0))
+                .abs();
+            let streak = (fast_sin(py * 22.0 + fast_sin(px * 2.2 + t * 0.5) * 2.5 + t * 1.5) * 0.5
+                + 0.5)
+                .powi(10);
+            let intensity = (streak * (0.5 + wave * 0.9) + wave * 0.22) * boost * 0.17;
+            let emit = f.palette.sample(py * 0.3 + t * 0.08 + wave * 0.18);
+            let index = x * 3;
+            row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
+            row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
+            row[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
+        }
+    });
+}
+
+fn render_orbs(front: &[f32], back: &mut [f32], f: &MilkFrame) {
+    let t = f.time;
+    let decay = (-f.dt * 2.2).exp();
+    let intensity = (0.25 + f.level * 0.8 + f.beat * 0.5) * 0.32;
+    let orbs: [(f32, f32, f32, [f32; 3]); 8] = std::array::from_fn(|index| {
+        let fi = index as f32;
+        let vx = 0.24 + frac(fi * 0.137 + 0.11) * 0.32;
+        let vy = 0.20 + frac(fi * 0.311 + 0.43) * 0.34;
+        let ox = frac(fi * 0.618 + 0.07);
+        let oy = frac(fi * 0.414 + 0.53);
+        let hue = frac(fi * 0.193 + 0.21);
+        let base_radius = 0.055 + frac(fi * 0.271 + 0.33) * 0.035;
+        let cx = (tri_wave(t * vx + ox) * 2.0 - 1.0) * f.aspect * 0.9;
+        let cy = (tri_wave(t * vy + oy) * 2.0 - 1.0) * 0.9;
+        let radius = (base_radius + f.bass * 0.045 + f.beat * 0.035).max(0.02);
+        let color = f.palette.sample(hue + t * 0.02);
+        (cx, cy, radius, color)
+    });
+    render_rows(f, back, move |f, y, row| {
+        let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
+        for x in 0..f.w {
+            let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
+            let prev = f.sample(front, px, py);
+            let mut emit = [0.0f32; 3];
+            for &(cx, cy, radius, color) in &orbs {
+                let dx = px - cx;
+                let dy = py - cy;
+                let dist2 = dx * dx + dy * dy;
+                let glow = fast_exp_neg(dist2 * 2.6 / (radius * radius));
+                let core = 1.0 - smoothstep(radius * 0.35, radius, dist2.sqrt());
+                let weight = glow * 0.3 + core * 0.85;
+                emit[0] += color[0] * weight;
+                emit[1] += color[1] * weight;
+                emit[2] += color[2] * weight;
+            }
+            let index = x * 3;
+            row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
+            row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
+            row[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
+        }
+    });
+}
+
+fn segment_distance(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let bax = ax - bx;
+    let bay = ay - by;
+    let pax = px - bx;
+    let pay = py - by;
+    let denom = bax * bax + bay * bay;
+    let h = if denom > 1e-6 {
+        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = pax - bax * h;
+    let dy = pay - bay * h;
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn render_glow(front: &[f32], back: &mut [f32], f: &MilkFrame) {
+    let t = f.time;
+    let decay = (-f.dt * 1.5).exp();
+    let intensity = (0.35 + f.level * 0.9 + f.beat * 0.5) * 0.26;
+    let sticks: [(f32, f32, f32, f32, [f32; 3]); 6] = std::array::from_fn(|index| {
+        let fi = index as f32;
+        let cx = fast_sin(t * (0.21 + 0.05 * frac(fi * 0.3)) + fi * 1.7) * f.aspect * 0.32;
+        let cy = fast_cos(t * (0.27 + 0.04 * frac(fi * 0.43)) + fi * 2.3) * 0.32;
+        let angle = t * (0.35 + 0.25 * frac(fi * 0.57)) + fi * 0.9 + f.mid * 0.8;
+        let length = 0.28 + 0.22 * frac(fi * 0.71) + f.treble * 0.22;
+        let dx = fast_cos(angle) * length;
+        let dy = fast_sin(angle) * length;
+        let color = f.palette.sample(frac(fi * 0.17 + 0.1 + t * 0.015));
+        (cx + dx, cy + dy, cx - dx, cy - dy, color)
+    });
+    render_rows(f, back, move |f, y, row| {
+        let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
+        for x in 0..f.w {
+            let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
+            let prev = f.sample(front, px, py);
+            let mut emit = [0.0f32; 3];
+            for &(ax, ay, bx, by, color) in &sticks {
+                let dist = segment_distance(px, py, ax, ay, bx, by);
+                let glow = fast_exp_neg(dist * dist * 70.0);
+                let core = 1.0 - smoothstep(0.0, 0.035, dist);
+                let weight = glow * 0.4 + core * 0.75;
+                emit[0] += color[0] * weight;
+                emit[1] += color[1] * weight;
+                emit[2] += color[2] * weight;
+            }
+            let index = x * 3;
+            row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
+            row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
+            row[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
+        }
+    });
+}
+
+fn render_matrix(front: &[f32], back: &mut [f32], f: &MilkFrame) {
+    let t = f.time;
+    let decay = (-f.dt * 2.8).exp();
+    let boost = 0.45 + f.level * 0.9 + f.beat * 0.6;
+    let cols = 18.0f32;
+    render_rows(f, back, move |f, y, row| {
+        let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
+        let vt = 0.5 - py * 0.5;
+        let cell_row = (vt * 28.0).floor().max(0.0);
+        let cell_v = (cell_row + 0.5) / 28.0;
+        let cell_u = cell_row as u32;
+        for x in 0..f.w {
+            let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
+            let uv_x = (px / (2.0 * f.aspect) + 0.5).clamp(0.0, 1.0);
+            let ci = (uv_x * cols).floor().min(cols - 1.0);
+            let in_col = frac(uv_x * cols);
+            let ci_u = ci as u32;
+            let speed = 0.35 + hash01(ci_u, 11) * 0.55 + f.mid * 0.45;
+            let fall = frac(t * speed * 0.22 + hash01(ci_u, 23)) * 1.5 - 0.25;
+            let d = fall - cell_v;
+            let trail = if (0.0..0.65).contains(&d) {
+                (1.0 - d / 0.65).powi(2)
+            } else {
+                0.0
+            };
+            let head = if (0.0..0.06).contains(&d) { 1.0 } else { 0.0 };
+            let band = if f.bands.is_empty() {
+                0.0
+            } else {
+                let index = ((ci as usize) * f.bands.len() / cols as usize).min(f.bands.len() - 1);
+                f.bands[index].clamp(0.0, 1.0)
+            };
+            let gate = hash01(
+                ci_u.wrapping_mul(73_856_093) ^ cell_u.wrapping_mul(19_349_663),
+                3,
+            );
+            let cell_on = if gate > 0.3 { 1.0 } else { 0.0 };
+            let gap = if in_col > 0.16 && in_col < 0.84 {
+                1.0
+            } else {
+                0.0
+            };
+            let intensity =
+                ((trail * (0.35 + band * 0.9) + head * 1.1) * cell_on * gap) * boost * 0.34;
+            let emit = f.palette.sample(0.15 + ci * 0.043 + d.max(0.0) * 0.35);
+            let prev = f.sample(front, px, py);
+            let index = x * 3;
+            row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
+            row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
+            row[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
+        }
+    });
+}
+
+fn render_fractal(front: &[f32], back: &mut [f32], f: &MilkFrame) {
+    let t = f.time;
+    let decay = (-f.dt * 1.5).exp();
+    let boost = 0.4 + f.level * 1.0 + f.beat * 0.6;
+    let cx = 0.36 + 0.08 * fast_sin(t * 0.23);
+    let cy = 0.42 * fast_cos(t * 0.19) - 0.12 + f.bass * 0.08;
+    let rot = t * 0.06;
+    let (sin_r, cos_r) = (fast_sin(rot), fast_cos(rot));
+    let scale = 1.45;
+    render_rows(f, back, move |f, y, row| {
+        let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
+        for x in 0..f.w {
+            let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
+            let mut zx = (px * cos_r + py * sin_r) / scale;
+            let mut zy = (-px * sin_r + py * cos_r) / scale;
+            let mut trap = 1.0f32;
+            let mut orbit = 0.0f32;
+            let mut escaped = 10.0f32;
+            for iter in 0..10 {
+                let nx = zx * zx - zy * zy + cx;
+                let ny = 2.0 * zx * zy + cy;
+                zx = nx;
+                zy = ny;
+                let magnitude = zx * zx + zy * zy;
+                trap = trap.min((zx * zy).abs());
+                orbit += 1.0 / (1.0 + magnitude);
+                if magnitude > 16.0 {
+                    escaped = (iter + 1) as f32;
+                    break;
+                }
+            }
+            let smooth = escaped / 10.0;
+            let filaments = 1.0 - smoothstep(0.0, 0.16, trap);
+            let intensity =
+                (filaments * 0.7 + (orbit / 10.0).min(1.0) * 0.5 + smooth * (1.0 - smooth) * 2.0)
+                    * boost
+                    * 0.16;
+            let emit = f
+                .palette
+                .sample(0.12 + smooth * 0.5 + trap * 0.1 + t * 0.03);
+            let prev = f.sample(front, px, py);
+            let index = x * 3;
+            row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
+            row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
+            row[index + 2] = (prev[2] * decay + emit[2] * intensity).clamp(0.0, 6.0);
+        }
+    });
+}
+
+/// Internal render size for the Milkdrop feedback buffer: scales with the
+/// viewport for sharper animation in large windows while capping the pixel
+/// count so the CPU renderer keeps its frame rate.
+fn milk_render_size(bounds: Rect) -> (usize, usize) {
+    const MAX_PIXELS: f32 = 420_000.0;
+    let aspect = (bounds.width() / bounds.height().max(1.0)).clamp(0.25, 6.0);
+    let desired_height = (bounds.height() / 2.0).round() as usize;
+    let budget_height = (MAX_PIXELS / aspect).sqrt() as usize;
+    let height = desired_height.clamp(MILK_RENDER_HEIGHT, budget_height.max(MILK_RENDER_HEIGHT));
+    let width = ((height as f32 * aspect).round() as usize).max(32);
+    (width, height)
 }
 
 /// Paints the Milkdrop-style feedback visualizer inside `bounds`.
@@ -1428,24 +2065,42 @@ pub fn paint_milkdrop(
     settings: &VisualizerSettings,
     frame: &VizFrame,
     now: Instant,
+    fps: u32,
 ) {
     painter.rect_filled(bounds, 2.0, Color32::BLACK);
     if bounds.width() < 8.0 || bounds.height() < 8.0 {
         return;
     }
-    let aspect = (bounds.width() / bounds.height().max(1.0)).clamp(1.0, 6.0);
-    let height = MILK_RENDER_HEIGHT;
-    let width = ((height as f32 * aspect).round() as usize).clamp(48, 400);
+    let (width, height) = milk_render_size(bounds);
     let milk = &mut runtime.milk;
-    let dt = milk.advance(frame, settings, now, width, height);
-    milk.render_frame(settings, dt);
-    let texture_id = milk.present(painter.ctx());
-    painter.image(
-        texture_id,
-        bounds,
-        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        Color32::WHITE,
-    );
+    let size_changed = milk.width != width || milk.height != height;
+    let look_changed = milk.last_look != Some((settings.milk_preset, settings.milk_palette));
+    let due = milk
+        .last_present
+        .is_none_or(|last| now.saturating_duration_since(last) >= fps_interval(fps))
+        || size_changed
+        || look_changed;
+    let use_gpu = !milk.gpu.is_failed();
+    if due {
+        let dt = milk.advance(frame, settings, now, width, height);
+        if use_gpu {
+            milk.gpu.submit(milk.gpu_frame(settings, dt));
+        } else {
+            milk.render_frame(settings, dt);
+            milk.present(painter.ctx());
+        }
+        milk.last_present = Some(now);
+    }
+    if use_gpu {
+        painter.add(Shape::Callback(milk.gpu.callback(bounds)));
+    } else if let Some(texture) = &milk.texture {
+        painter.image(
+            texture.id(),
+            bounds,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
     painter.rect_stroke(
         bounds,
         2.0,
@@ -1556,10 +2211,27 @@ pub fn paint_visualizer(
     match settings.mode {
         VizMode::Off | VizMode::Random => {}
         VizMode::Spectrum => {
-            paint_spectrum(&mut shapes, bounds, runtime, settings, palette, time, cell_w, cell_h);
+            paint_spectrum(
+                &mut shapes,
+                bounds,
+                runtime,
+                settings,
+                palette,
+                time,
+                cell_w,
+                cell_h,
+            );
         }
         VizMode::Oscilloscope => {
-            paint_oscilloscope(&mut shapes, bounds, runtime, settings, palette, cell_w, cell_h);
+            paint_oscilloscope(
+                &mut shapes,
+                bounds,
+                runtime,
+                settings,
+                palette,
+                cell_w,
+                cell_h,
+            );
         }
     }
 
@@ -1587,7 +2259,9 @@ fn paint_spectrum(
             continue;
         }
         let value = runtime.bars[column].clamp(0.0, 1.0);
-        let units = (value * VIZ_ROWS as f32).round().clamp(0.0, VIZ_ROWS as f32) as usize;
+        let units = (value * VIZ_ROWS as f32)
+            .round()
+            .clamp(0.0, VIZ_ROWS as f32) as usize;
         let flicker = if matches!(settings.coloring, VizColoring::Fire) {
             0.86 + 0.14 * ((time * 10.0 + column as f64 * 0.71).sin() as f32 * 0.5 + 0.5)
         } else {
@@ -1606,11 +2280,7 @@ fn paint_spectrum(
             VizColoring::Fire => {
                 let tip = units.saturating_sub(1) as f32;
                 for row in 0..units {
-                    let fraction = if tip <= 0.0 {
-                        1.0
-                    } else {
-                        row as f32 / tip
-                    };
+                    let fraction = if tip <= 0.0 { 1.0 } else { row as f32 / tip };
                     let index = ((1.0 - fraction) * (VIZ_ROWS - 1) as f32).round() as usize;
                     let color = shade(palette.spectrum[index.min(VIZ_ROWS - 1)], flicker);
                     push_cell(
@@ -1638,8 +2308,8 @@ fn paint_spectrum(
         }
 
         if settings.peaks {
-            let peak_units = (runtime.peaks[column].clamp(0.0, 1.0) * VIZ_ROWS as f32).round()
-                as usize;
+            let peak_units =
+                (runtime.peaks[column].clamp(0.0, 1.0) * VIZ_ROWS as f32).round() as usize;
             if peak_units >= 1 {
                 let row = (peak_units - 1).min(VIZ_ROWS - 1);
                 if matches!(settings.coloring, VizColoring::Line) {
@@ -1657,7 +2327,14 @@ fn paint_spectrum(
                     ));
                 } else {
                     push_cell(
-                        shapes, bounds, column, row, cell_w, cell_h, gap_x * 2.0, gap_y * 1.5,
+                        shapes,
+                        bounds,
+                        column,
+                        row,
+                        cell_w,
+                        cell_h,
+                        gap_x * 2.0,
+                        gap_y * 1.5,
                         palette.peak,
                     );
                 }
@@ -1804,7 +2481,10 @@ mod tests {
         let mut now = start + std::time::Duration::from_millis(16);
         runtime.advance(&silent, &settings, now);
         let fallen = runtime.bars[0];
-        assert!(fallen < 0.99 && fallen > 0.9, "bars should fall gradually: {fallen}");
+        assert!(
+            fallen < 0.99 && fallen > 0.9,
+            "bars should fall gradually: {fallen}"
+        );
         for _ in 0..200 {
             now += std::time::Duration::from_millis(16);
             runtime.advance(&silent, &settings, now);
@@ -1821,7 +2501,11 @@ mod tests {
         runtime.advance(&frame(vec![0.8; 64], vec![]), &settings, start);
         let peak = runtime.peaks[0];
         let silent = frame(vec![0.0; 64], vec![]);
-        runtime.advance(&silent, &settings, start + std::time::Duration::from_millis(16));
+        runtime.advance(
+            &silent,
+            &settings,
+            start + std::time::Duration::from_millis(16),
+        );
         assert!(runtime.bars[0] < peak);
         assert!(runtime.peaks[0] <= peak);
         assert!(runtime.peaks[0] > runtime.bars[0]);
@@ -1872,10 +2556,44 @@ mod tests {
             peak_falloff: VizFalloff::Slower,
             milk_preset: MilkPreset::Vortex,
             milk_palette: MilkPaletteId::Sunset,
+            fps_widget: 15,
+            fps_window: 30,
         };
         let encoded = serde_json::to_string(&settings).expect("serialize");
         let decoded: VisualizerSettings = serde_json::from_str(&encoded).expect("deserialize");
         assert_eq!(decoded, settings);
+    }
+
+    #[test]
+    fn visualizer_fps_defaults_and_clamps_interval() {
+        let defaults = VisualizerSettings::default();
+        assert_eq!(defaults.fps_widget, 12);
+        assert_eq!(defaults.fps_window, 60);
+        assert_eq!(
+            defaults.widget_frame_interval(),
+            Duration::from_secs_f32(1.0 / 12.0)
+        );
+        assert_eq!(
+            defaults.window_frame_interval(),
+            Duration::from_secs_f32(1.0 / 60.0)
+        );
+
+        let legacy: VisualizerSettings =
+            serde_json::from_str(r#"{"peaks":false}"#).expect("deserialize legacy settings");
+        assert_eq!(legacy.fps_widget, 12);
+        assert_eq!(legacy.fps_window, 60);
+        assert!(!legacy.peaks);
+
+        let clamped = VisualizerSettings {
+            fps_widget: 0,
+            fps_window: 10_000,
+            ..VisualizerSettings::default()
+        };
+        assert_eq!(clamped.widget_frame_interval(), Duration::from_secs(1));
+        assert_eq!(
+            clamped.window_frame_interval(),
+            Duration::from_secs_f32(1.0 / 144.0)
+        );
     }
 
     #[test]
@@ -1914,9 +2632,7 @@ mod tests {
             let mut runtime = VisualizerRuntime::default();
             let active = frame(
                 vec![0.8; 64],
-                (0..128)
-                    .map(|index| (index as f32 * 0.2).sin())
-                    .collect(),
+                (0..128).map(|index| (index as f32 * 0.2).sin()).collect(),
             );
             let start = Instant::now();
             let mut now = start;
@@ -1932,6 +2648,20 @@ mod tests {
                 "preset {preset:?} rendered an almost black frame"
             );
         }
+    }
+
+    #[test]
+    fn milk_render_size_scales_with_viewport_and_caps_pixels() {
+        let size =
+            |w: f32, h: f32| milk_render_size(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h)));
+        let small = size(300.0, 112.0);
+        let medium = size(712.0, 397.0);
+        let full = size(1920.0, 1080.0);
+        assert_eq!(small.1, MILK_RENDER_HEIGHT);
+        assert!(medium.0 > small.0 && medium.1 > small.1);
+        assert!(full.1 > medium.1);
+        assert!(full.0 * full.1 <= 425_000);
+        assert!((full.0 as f32 / full.1 as f32 - 1920.0 / 1080.0).abs() < 0.05);
     }
 
     #[test]
@@ -1988,5 +2718,82 @@ mod tests {
         let mut runtime = VisualizerRuntime::default();
         assert_eq!(runtime.effective(&concrete, Some("track-1")), concrete);
         assert_eq!(runtime.effective(&concrete, Some("track-2")), concrete);
+    }
+
+    #[test]
+    fn setting_changes_apply_immediately_on_the_same_track() {
+        let initial = VisualizerSettings {
+            engine: VizEngine::Winamp,
+            mode: VizMode::Spectrum,
+            palette: VizPaletteId::Classic,
+            coloring: VizColoring::Normal,
+            osc_style: VizOscStyle::Lines,
+            bandwidth: VizBandwidth::Thin,
+            milk_preset: MilkPreset::Plasma,
+            milk_palette: MilkPaletteId::Aurora,
+            ..VisualizerSettings::default()
+        };
+        let mut runtime = VisualizerRuntime::default();
+        assert_eq!(runtime.effective(&initial, Some("track-1")), initial);
+
+        let changed = VisualizerSettings {
+            engine: VizEngine::Milkdrop,
+            mode: VizMode::Oscilloscope,
+            palette: VizPaletteId::Neon,
+            milk_preset: MilkPreset::Vortex,
+            milk_palette: MilkPaletteId::Fire,
+            ..initial
+        };
+        let applied = runtime.effective(&changed, Some("track-1"));
+        assert_eq!(applied.engine, VizEngine::Milkdrop);
+        assert_eq!(applied.mode, VizMode::Oscilloscope);
+        assert_eq!(applied.palette, VizPaletteId::Neon);
+        assert_eq!(applied.milk_preset, MilkPreset::Vortex);
+        assert_eq!(applied.milk_palette, MilkPaletteId::Fire);
+
+        // Switching a concrete option to Random picks a concrete value right away,
+        // then keeps it stable for the rest of the same track.
+        let randomized = VisualizerSettings {
+            engine: VizEngine::Random,
+            ..changed.clone()
+        };
+        let picked = runtime.effective(&randomized, Some("track-1"));
+        assert!(VizEngine::ALL.contains(&picked.engine));
+        assert_eq!(runtime.effective(&randomized, Some("track-1")), picked);
+    }
+
+    #[test]
+    fn milk_palette_change_resets_feedback_immediately() {
+        let mut settings = VisualizerSettings {
+            engine: VizEngine::Milkdrop,
+            milk_preset: MilkPreset::Plasma,
+            milk_palette: MilkPaletteId::Aurora,
+            ..VisualizerSettings::default()
+        };
+        let mut runtime = VisualizerRuntime::default();
+        let active = frame(
+            vec![0.8; 64],
+            (0..128).map(|index| (index as f32 * 0.2).sin()).collect(),
+        );
+        let mut now = Instant::now();
+        for _ in 0..6 {
+            now += std::time::Duration::from_millis(33);
+            let dt = runtime
+                .milk
+                .advance(&active, &settings, now, 160, MILK_RENDER_HEIGHT);
+            runtime.milk.render_frame(&settings, dt);
+        }
+        assert!(runtime.milk.luminance_sum() > 0.0);
+
+        settings.milk_palette = MilkPaletteId::Fire;
+        now += std::time::Duration::from_millis(33);
+        runtime
+            .milk
+            .advance(&active, &settings, now, 160, MILK_RENDER_HEIGHT);
+        assert_eq!(
+            runtime.milk.luminance_sum(),
+            0.0,
+            "palette change should clear the previous feedback frame"
+        );
     }
 }

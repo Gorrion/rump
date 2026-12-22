@@ -121,6 +121,7 @@
       <input id="volume" type="range" min="0" max="100" value="70">
       <span id="volume-label">70%</span>
       <button id="repeat" class="small" title="Repeat mode">off</button>
+      <button id="shuffle" class="small" title="Shuffle queue">off</button>
     </div>
     <div id="error" class="error"></div>
   </section>
@@ -203,6 +204,8 @@ function render(snapshot) {
   }
   $("volume-label").textContent = `${snapshot.volume}%`;
   $("repeat").textContent = snapshot.repeat;
+  $("shuffle").textContent = snapshot.shuffle ? "shuffle: on" : "shuffle: off";
+  $("shuffle").classList.toggle("primary", Boolean(snapshot.shuffle));
   showError(snapshot.error || "");
 }
 
@@ -258,6 +261,7 @@ function bind() {
     action("volume", { value: Number(event.target.value) }).then(() => refresh()).catch((e) => showError(e.message));
   });
   $("repeat").addEventListener("click", () => action("repeat", { mode: "toggle" }).then(() => refresh()).catch((e) => showError(e.message)));
+  $("shuffle").addEventListener("click", () => action("shuffle", { enabled: !(state.snapshot && state.snapshot.shuffle) }).then(() => refresh()).catch((e) => showError(e.message)));
 
   const runSearch = async () => {
     const query = $("query").value.trim();

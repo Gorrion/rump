@@ -16,8 +16,7 @@ use serde_json::{Value, json};
 
 use crate::error::{Result, RumpError};
 use crate::model::{
-    AlbumSummary, ArtistSummary, PlaylistSummary, SearchResult, Station,
-    StreamSource, Track,
+    AlbumSummary, ArtistSummary, PlaylistSummary, SearchResult, Station, StreamSource, Track,
 };
 use crate::providers::MusicProvider;
 use crate::providers::yandex::auth::{TokenSource, TokenStore};
@@ -195,19 +194,35 @@ impl YandexProvider {
         let uid = client.uid().await?.to_string();
         let path = YandexClient::path("/users/{userId}/likes/tracks", &[("userId", &uid)]);
         let value = client.get(&path).await?;
-        let ids: Vec<String> = value
-            .pointer("/library/tracks")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        value_to_string(item).or_else(|| item.get("id").and_then(value_to_string))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.fetch_tracks_with(&client, &ids).await
+        let ids = parse_library_track_ids(&value);
+        Ok(dedup_tracks(self.fetch_tracks_with(&client, &ids).await?))
+    }
+
+    pub async fn fetch_disliked_tracks(&self) -> Result<Vec<Track>> {
+        let client = self.require_client().await?;
+        let uid = client.uid().await?.to_string();
+        let path = YandexClient::path("/users/{userId}/dislikes/tracks", &[("userId", &uid)]);
+        let value = client.get(&path).await?;
+        let ids = parse_library_track_ids(&value);
+        Ok(dedup_tracks(self.fetch_tracks_with(&client, &ids).await?))
+    }
+
+    pub async fn remove_disliked_tracks(&self, track_ids: &[String]) -> Result<()> {
+        if track_ids.is_empty() {
+            return Ok(());
+        }
+        let client = self.require_client().await?;
+        let uid = client.uid().await?.to_string();
+        let path = YandexClient::path(
+            "/users/{userId}/dislikes/tracks/remove",
+            &[("userId", &uid)],
+        );
+        let fields: Vec<(&str, String)> = track_ids
+            .iter()
+            .map(|id| ("track-ids", id.clone()))
+            .collect();
+        client.post_form(&path, &fields).await?;
+        Ok(())
     }
 
     pub async fn send_radio_started(&self, station_id: &str) -> Result<()> {
@@ -334,16 +349,7 @@ impl YandexProvider {
             &[("userId", uid), ("kind", kind)],
         );
         let value = client.get(&path).await?;
-        let mut ids = Vec::new();
-        if let Some(items) = value.get("tracks").and_then(Value::as_array) {
-            for item in items {
-                if let Some(id) =
-                    value_to_string(item).or_else(|| item.get("id").and_then(value_to_string))
-                {
-                    ids.push(id);
-                }
-            }
-        }
+        let ids = parse_playlist_track_ids(&value);
         self.fetch_tracks_with(&client, &ids).await
     }
 
@@ -456,6 +462,51 @@ impl YandexProvider {
             )
             .await?;
         Ok(())
+    }
+
+    /// Removes the first matching track from a user playlist. Returns whether a track was found.
+    pub async fn remove_track_from_playlist(
+        &self,
+        uid: &str,
+        kind: &str,
+        track: &Track,
+    ) -> Result<bool> {
+        let track_id = yandex_track_id(track).ok_or_else(|| {
+            RumpError::Invalid("only Yandex tracks can be removed from playlists".into())
+        })?;
+        let client = self.require_client().await?;
+        let playlist_path = YandexClient::path(
+            "/users/{userId}/playlists/{kind}",
+            &[("userId", uid), ("kind", kind)],
+        );
+        let playlist = client.get(&playlist_path).await?;
+        let ids = parse_playlist_track_ids(&playlist);
+        let Some(at) = ids
+            .iter()
+            .position(|candidate| track_ids_match(candidate, track_id))
+        else {
+            return Ok(false);
+        };
+        let revision = playlist
+            .get("revision")
+            .and_then(value_to_string)
+            .unwrap_or_else(|| "0".to_string());
+        let diff = playlist_delete_diff(at, at + 1);
+        let change_path = YandexClient::path(
+            "/users/{userId}/playlists/{kind}/change",
+            &[("userId", uid), ("kind", kind)],
+        );
+        client
+            .post_urlencoded(
+                &change_path,
+                &[
+                    ("kind", kind.to_string()),
+                    ("revision", revision),
+                    ("diff", diff),
+                ],
+            )
+            .await?;
+        Ok(true)
     }
 
     pub async fn fetch_user_artists(&self) -> Result<Vec<ArtistSummary>> {
@@ -765,6 +816,15 @@ impl MusicProvider for YandexProvider {
         YandexProvider::add_track_to_playlist(self, uid, kind, track).await
     }
 
+    async fn remove_track_from_playlist(
+        &self,
+        uid: &str,
+        kind: &str,
+        track: &Track,
+    ) -> Result<bool> {
+        YandexProvider::remove_track_from_playlist(self, uid, kind, track).await
+    }
+
     async fn user_artists(&self) -> Result<Vec<ArtistSummary>> {
         self.fetch_user_artists().await
     }
@@ -796,26 +856,6 @@ impl MusicProvider for YandexProvider {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -838,6 +878,26 @@ mod tests {
                 "tracks": [{ "id": "20599729", "albumId": "2347459" }],
             }])
         );
+    }
+
+    #[test]
+    fn playlist_delete_diff_matches_api_shape() {
+        let diff = playlist_delete_diff(2, 3);
+        let parsed: Value = serde_json::from_str(&diff).expect("diff json");
+        assert_eq!(parsed, json!([{ "op": "delete", "from": 2, "to": 3 }]));
+    }
+
+    #[test]
+    fn parses_playlist_track_ids_and_matches_album_suffixes() {
+        let playlist = json!({
+            "revision": 7,
+            "tracks": ["20599729:2347459", { "id": "111:222" }, "333", { "title": "No id" }]
+        });
+        let ids = parse_playlist_track_ids(&playlist);
+        assert_eq!(ids, vec!["20599729:2347459", "111:222", "333"]);
+        assert!(track_ids_match("20599729:2347459", "20599729"));
+        assert!(track_ids_match("111", "111:222"));
+        assert!(!track_ids_match("111", "112"));
     }
 
     #[test]
@@ -920,7 +980,7 @@ mod tests {
         let value = json!({
             "id": 12345,
             "title": "Song",
-            "artists": [{"name": "Artist A"}, {"name": "Artist B"}],
+            "artists": [{"id": 555, "name": "Artist A"}, {"id": 556, "name": "Artist B"}],
             "albums": [{"id": 777, "title": "Album X", "coverUri": "avatars.yandex.net/x%%"}],
             "durationMs": 210000,
             "coverUri": "//avatars.yandex.net/cover/%%"
@@ -929,6 +989,7 @@ mod tests {
         assert_eq!(track.id, "ym:12345");
         assert_eq!(track.title, "Song");
         assert_eq!(track.artists, vec!["Artist A", "Artist B"]);
+        assert_eq!(track.artist_id.as_deref(), Some("555"));
         assert_eq!(track.album.as_deref(), Some("Album X"));
         assert_eq!(track.album_id.as_deref(), Some("777"));
         assert_eq!(track.duration_ms, 210_000);
@@ -963,6 +1024,36 @@ mod tests {
         assert_eq!(tracks[0].title, "First");
         assert_eq!(yandex_track_id(&tracks[0]), Some("111"));
         assert_eq!(parse_chart_track_ids(&value), vec!["111", "2"]);
+    }
+
+    #[test]
+    fn dedups_library_ids_and_tracks() {
+        let value = json!({
+            "library": {
+                "tracks": [
+                    {"id": 1},
+                    "2",
+                    {"id": "1"},
+                    {"id": 3},
+                    "2"
+                ]
+            }
+        });
+        assert_eq!(parse_library_track_ids(&value), vec!["1", "2", "3"]);
+        let tracks = dedup_tracks(vec![
+            Track::yandex("1", "One", vec![], None, None, None, 0, None),
+            Track::yandex("2", "Two", vec![], None, None, None, 0, None),
+            Track::yandex("1", "One", vec![], None, None, None, 0, None),
+            Track::yandex("3", "Three", vec![], None, None, None, 0, None),
+            Track::yandex("2", "Two", vec![], None, None, None, 0, None),
+        ]);
+        assert_eq!(
+            tracks
+                .iter()
+                .map(|track| track.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ym:1", "ym:2", "ym:3"]
+        );
     }
 
     #[test]

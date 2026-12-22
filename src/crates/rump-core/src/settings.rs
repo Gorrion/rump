@@ -63,6 +63,8 @@ pub struct Settings {
     pub http: HttpSettings,
     pub hotkeys: HotkeysSettings,
     pub equalizer: EqualizerSettings,
+    /// Remember the last song and position played from a user playlist.
+    pub remember_last_played: bool,
 }
 
 impl Default for Settings {
@@ -81,6 +83,7 @@ impl Default for Settings {
             http: HttpSettings::default(),
             hotkeys: HotkeysSettings::default(),
             equalizer: EqualizerSettings::default(),
+            remember_last_played: true,
         }
     }
 }

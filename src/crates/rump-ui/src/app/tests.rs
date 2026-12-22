@@ -1,7 +1,66 @@
-use super::*;
-use super::widgets::{queue_follow_scroll_offset};
+use super::lyrics::{
+    LYRICS_FONT_MAX, LYRICS_FONT_MIN, LyricLine, lyric_font_size, lyric_line_index, parse_lyrics,
+    upcoming_lyric_line, with_estimated_timing,
+};
 use super::text::{is_current_track, playlist_matches, track_display};
-use super::lyrics::{LYRICS_FONT_MAX, LYRICS_FONT_MIN, LyricLine, lyric_font_size, lyric_line_index, parse_lyrics, upcoming_lyric_line, with_estimated_timing};
+use super::widgets::queue_follow_scroll_offset;
+use super::yandex::{
+    add_targets_selected_playlist, reloads_playlist_on_refresh, reselect_reloads_playlist,
+};
+use super::*;
+
+#[test]
+fn refresh_reloads_selected_playlist_except_my_wave() {
+    assert!(!reloads_playlist_on_refresh(&SelectedPlaylist::MyWave));
+    assert!(reloads_playlist_on_refresh(&SelectedPlaylist::Liked));
+    assert!(reloads_playlist_on_refresh(&SelectedPlaylist::Disliked));
+    assert!(reloads_playlist_on_refresh(&SelectedPlaylist::User {
+        uid: "1".into(),
+        kind: "3".into(),
+        title: "Road Trip".into(),
+    }));
+    assert!(reloads_playlist_on_refresh(&SelectedPlaylist::Wave {
+        track_id: "42".into(),
+        label: "Wave".into(),
+    }));
+    assert!(reloads_playlist_on_refresh(&SelectedPlaylist::Chart {
+        chart_type: "russia".into(),
+        title: "Chart: Russia".into(),
+    }));
+}
+
+#[test]
+fn adding_to_selected_user_playlist_refreshes_it() {
+    let selected = SelectedPlaylist::User {
+        uid: "42".into(),
+        kind: "7".into(),
+        title: "Road Trip".into(),
+    };
+    assert!(add_targets_selected_playlist(Some(&selected), "42", "7"));
+    assert!(!add_targets_selected_playlist(Some(&selected), "42", "8"));
+    assert!(!add_targets_selected_playlist(Some(&selected), "43", "7"));
+    assert!(!add_targets_selected_playlist(
+        Some(&SelectedPlaylist::Liked),
+        "42",
+        "7"
+    ));
+    assert!(!add_targets_selected_playlist(None, "42", "7"));
+}
+
+#[test]
+fn reselecting_active_playlist_reloads_in_place() {
+    let liked = SelectedPlaylist::Liked;
+    let other = SelectedPlaylist::Disliked;
+    assert!(reselect_reloads_playlist(Some(&liked), &liked, true));
+    assert!(!reselect_reloads_playlist(Some(&liked), &liked, false));
+    assert!(!reselect_reloads_playlist(Some(&liked), &other, true));
+    assert!(!reselect_reloads_playlist(None, &liked, true));
+    assert!(!reselect_reloads_playlist(
+        Some(&SelectedPlaylist::MyWave),
+        &SelectedPlaylist::MyWave,
+        true
+    ));
+}
 
 #[test]
 fn playlist_filter_matches_case_insensitively() {
@@ -16,7 +75,16 @@ fn playlist_filter_matches_case_insensitively() {
 fn track_display_uses_artist_only_when_present() {
     let local = Track::local(PathBuf::from("/music/song.flac"), "Song", 1000);
     assert_eq!(track_display(&local), "Song");
-    let yandex = Track::yandex("1", "Song", vec!["Artist".into()], None, None, 1000, None);
+    let yandex = Track::yandex(
+        "1",
+        "Song",
+        vec!["Artist".into()],
+        None,
+        None,
+        None,
+        1000,
+        None,
+    );
     assert_eq!(track_display(&yandex), "Song — Artist");
 }
 
@@ -162,8 +230,17 @@ fn queue_follow_scrolls_down_one_row_when_next_song_leaves_view() {
 
 #[test]
 fn current_track_matches_by_id() {
-    let track = Track::yandex("42", "Song", vec!["Artist".into()], None, None, 1000, None);
-    let other = Track::yandex("43", "Other", Vec::new(), None, None, 1000, None);
+    let track = Track::yandex(
+        "42",
+        "Song",
+        vec!["Artist".into()],
+        None,
+        None,
+        None,
+        1000,
+        None,
+    );
+    let other = Track::yandex("43", "Other", Vec::new(), None, None, None, 1000, None);
     assert!(is_current_track(Some(&track), &track));
     assert!(!is_current_track(Some(&other), &track));
     assert!(!is_current_track(None, &track));

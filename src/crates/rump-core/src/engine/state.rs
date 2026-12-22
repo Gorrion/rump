@@ -36,7 +36,13 @@ impl Inner {
             position
         };
         let port = self.http_port.load(Ordering::Relaxed);
-        let equalizer = lock(&self.settings).equalizer.clone().clamped();
+        let (equalizer, remember_last_played) = {
+            let settings = lock(&self.settings);
+            (
+                settings.equalizer.clone().clamped(),
+                settings.remember_last_played,
+            )
+        };
         PlayerSnapshot {
             status: state.status,
             track: state.current.clone(),
@@ -46,13 +52,16 @@ impl Inner {
             queue_index: state.queue.current_index(),
             queue_len: state.queue.len(),
             repeat: state.repeat,
+            shuffle: state.shuffle,
             source: state.source.clone(),
             error: state.error.clone(),
             audio_backend: state.audio_backend.clone(),
             yandex_configured: self.yandex.is_configured(),
             yandex_login_pending: lock(&self.login).cancel.is_some(),
+            disliked_track_ids: lock(&self.disliked).yandex_ids(),
             http_port: (port > 0).then_some(port),
             equalizer,
+            remember_last_played,
         }
     }
 
@@ -103,11 +112,11 @@ impl Inner {
     }
 
     pub(super) fn remember_dislike(&self, track: &Track) -> bool {
-        let Some(track_id) = yandex_id_of(track) else {
+        if yandex_id_of(track).is_none() {
             return false;
-        };
+        }
         let mut disliked = lock(&self.disliked);
-        if !disliked.insert(track_id) {
+        if !disliked.insert_track(track) {
             return false;
         }
         if let Err(err) = disliked.save(&self.paths.disliked_tracks_path()) {

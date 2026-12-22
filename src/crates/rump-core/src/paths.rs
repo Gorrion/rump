@@ -102,6 +102,10 @@ impl Paths {
         self.config_dir.join("disliked_tracks.json")
     }
 
+    pub fn last_playback_path(&self) -> PathBuf {
+        self.config_dir.join("last_playback.json")
+    }
+
     pub fn streams_cache_dir(&self) -> PathBuf {
         self.cache_dir.join("streams")
     }

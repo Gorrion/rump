@@ -400,12 +400,11 @@ pub struct IpcClient {
 
 impl IpcClient {
     pub fn connect(socket_path: &Path) -> Result<Self> {
-        let stream = connect_blocking(socket_path).map_err(|source| {
-            RumpError::DaemonUnavailable {
+        let stream =
+            connect_blocking(socket_path).map_err(|source| RumpError::DaemonUnavailable {
                 path: socket_path.to_path_buf(),
                 source,
-            }
-        })?;
+            })?;
         let reader_stream = stream.try_clone().map_err(RumpError::Io)?;
         Ok(Self {
             stream,

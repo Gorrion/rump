@@ -283,6 +283,11 @@ async fn ipc_server_roundtrip_and_events() {
             .expect("repeat");
         assert_eq!(repeat["repeat"], json!("all"));
 
+        let shuffle = client
+            .call("shuffle", json!({ "enabled": true }))
+            .expect("shuffle");
+        assert_eq!(shuffle["shuffle"], json!(true));
+
         let search = client
             .call("search", json!({ "query": "sample" }))
             .expect("search");
@@ -469,6 +474,17 @@ async fn http_api_yaamp_compatibility_endpoints() {
         .expect("repeat json");
     assert_eq!(action_ok["success"], json!(true));
     assert_eq!(action_ok["result"]["repeat"], json!("one"));
+
+    let shuffle: Value = http
+        .get(format!("{base}/shuffle?enabled=true"))
+        .send()
+        .await
+        .expect("shuffle")
+        .json()
+        .await
+        .expect("shuffle json");
+    assert_eq!(shuffle["success"], json!(true));
+    assert_eq!(shuffle["state"]["shuffle"], json!(true));
 
     let missing_action = http
         .post(format!("{base}/api/action"))

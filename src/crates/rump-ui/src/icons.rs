@@ -13,6 +13,7 @@ pub enum Icon {
     Stop,
     Repeat,
     RepeatOne,
+    Shuffle,
     Heart,
     HeartBroken,
     Search,
@@ -26,6 +27,7 @@ pub enum Icon {
     ChevronDown,
     Folder,
     Settings,
+    PopOut,
 }
 
 pub fn paint_icon(
@@ -100,6 +102,18 @@ pub fn paint_icon(
                 line((0.0, -0.07), (0.0, 0.07));
                 line((-0.05, -0.02), (0.0, -0.07));
             }
+        }
+        Icon::Shuffle => {
+            line((-0.27, -0.19), (-0.12, -0.19));
+            line((-0.12, -0.19), (0.12, 0.19));
+            line((0.12, 0.19), (0.27, 0.19));
+            line((0.19, 0.11), (0.27, 0.19));
+            line((0.19, 0.27), (0.27, 0.19));
+            line((-0.27, 0.19), (-0.12, 0.19));
+            line((-0.12, 0.19), (0.12, -0.19));
+            line((0.12, -0.19), (0.27, -0.19));
+            line((0.19, -0.27), (0.27, -0.19));
+            line((0.19, -0.11), (0.27, -0.19));
         }
         Icon::Heart => heart(),
         Icon::HeartBroken => {
@@ -194,6 +208,15 @@ pub fn paint_icon(
                 1.0,
                 color,
             );
+        }
+        Icon::PopOut => {
+            line((-0.26, -0.06), (-0.26, 0.26));
+            line((-0.26, 0.26), (0.10, 0.26));
+            line((0.10, 0.10), (0.10, 0.26));
+            line((-0.26, -0.06), (-0.10, -0.06));
+            line((-0.04, 0.04), (0.27, -0.27));
+            line((0.27, -0.27), (0.09, -0.27));
+            line((0.27, -0.27), (0.27, -0.09));
         }
         Icon::Settings => {
             // Gear: ring, radial teeth and an empty hub.

@@ -12,6 +12,7 @@ use crate::visualizer::VisualizerSettings;
 pub enum SelectedPlaylist {
     MyWave,
     Liked,
+    Disliked,
     User {
         uid: String,
         kind: String,
@@ -32,6 +33,7 @@ impl SelectedPlaylist {
         match self {
             Self::MyWave => "My Wave",
             Self::Liked => "Liked",
+            Self::Disliked => "Disliked",
             Self::User { title, .. } => title,
             Self::Wave { label, .. } => label,
             Self::Chart { title, .. } => title,
@@ -52,7 +54,7 @@ pub struct RecentWave {
 /// Minimum and maximum inner window size persisted across runs (matches the
 /// `ViewportBuilder` min size and keeps restored values sane).
 pub const MIN_WINDOW_WIDTH: f32 = 300.0;
-pub const MIN_WINDOW_HEIGHT: f32 = 64.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 20.0;
 pub const MAX_WINDOW_WIDTH: f32 = 2000.0;
 pub const MAX_WINDOW_HEIGHT: f32 = 1600.0;
 pub const DEFAULT_WINDOW_WIDTH: f32 = 340.0;
@@ -305,6 +307,10 @@ mod tests {
         state.set_last_playlist(&path, Some(liked.clone()));
         assert_eq!(UiState::load(&path).last_playlist, Some(liked));
 
+        let disliked = SelectedPlaylist::Disliked;
+        state.set_last_playlist(&path, Some(disliked.clone()));
+        assert_eq!(UiState::load(&path).last_playlist, Some(disliked));
+
         let user = SelectedPlaylist::User {
             uid: "123".into(),
             kind: "7".into(),
@@ -335,6 +341,7 @@ mod tests {
     fn selected_playlist_titles() {
         assert_eq!(SelectedPlaylist::MyWave.title(), "My Wave");
         assert_eq!(SelectedPlaylist::Liked.title(), "Liked");
+        assert_eq!(SelectedPlaylist::Disliked.title(), "Disliked");
         assert_eq!(
             SelectedPlaylist::User {
                 uid: "1".into(),
@@ -458,6 +465,8 @@ mod tests {
         assert_eq!(defaults.visualizer.bandwidth, VizBandwidth::Random);
         assert_eq!(defaults.visualizer.milk_preset, MilkPreset::Random);
         assert_eq!(defaults.visualizer.milk_palette, MilkPaletteId::Random);
+        assert_eq!(defaults.visualizer.fps_widget, 12);
+        assert_eq!(defaults.visualizer.fps_window, 60);
 
         let legacy = dir.path().join("legacy.json");
         std::fs::write(&legacy, r#"{"show_eq":true}"#).expect("write");
@@ -470,6 +479,8 @@ mod tests {
         settings.palette = VizPaletteId::Neon;
         settings.milk_preset = crate::visualizer::MilkPreset::Kaleido;
         settings.milk_palette = crate::visualizer::MilkPaletteId::Neon;
+        settings.fps_widget = 12;
+        settings.fps_window = 30;
         state.set_visualizer(&path, settings.clone());
         assert_eq!(UiState::load(&path).visualizer, settings);
     }

@@ -1,8 +1,11 @@
+use super::lyrics::{
+    LyricsAnimation, ParsedLyrics, lyrics_full_button_ui, paint_lyrics_overlay,
+    with_estimated_timing,
+};
+use super::search::service_tabs_ui;
+use super::text::truncate;
+use super::widgets::widget_frame;
 use super::*;
-use super::widgets::{widget_frame};
-use super::search::{service_tabs_ui};
-use super::text::{truncate};
-use super::lyrics::{LyricsAnimation, ParsedLyrics, lyrics_full_button_ui, paint_lyrics_overlay, with_estimated_timing};
 
 impl RumpApp {
     /// Reconcile the local equalizer draft with snapshots coming from the core.
@@ -177,6 +180,7 @@ impl RumpApp {
                 "RUMP PLAYER",
                 Some(led),
                 |_| {},
+                |_| {},
                 |ui| self.controls_ui(ui),
             );
             if hide {
@@ -196,6 +200,7 @@ impl RumpApp {
                     ui.add_space(6.0);
                     requested_service = service_tabs_ui(ui, current_service, yandex_configured);
                 },
+                |_| {},
                 |ui| self.playlist_ui(ui),
             );
             if let Some(service) = requested_service {
@@ -209,8 +214,30 @@ impl RumpApp {
             }
         }
         if self.show_viz {
-            let (_, hide, _) =
-                widget_frame(ui, "VISUALIZER", None, |_| {}, |ui| self.viz_ui(ui));
+            let viz_window_open = self.show_viz_window;
+            let mut toggle_viz_window = false;
+            let (_, hide, _) = widget_frame(
+                ui,
+                "VISUALIZER",
+                None,
+                |_| {},
+                |ui| {
+                    if ui
+                        .add(
+                            IconButton::new(Icon::PopOut, egui::vec2(18.0, 15.0))
+                                .active(viz_window_open)
+                                .tooltip("Open visualizer in a new window"),
+                        )
+                        .clicked()
+                    {
+                        toggle_viz_window = true;
+                    }
+                },
+                |ui| self.viz_ui(ui),
+            );
+            if toggle_viz_window {
+                self.show_viz_window = !self.show_viz_window;
+            }
             if hide {
                 self.show_viz = false;
                 self.persist_visibility();
@@ -222,9 +249,14 @@ impl RumpApp {
             } else {
                 BUTTON_DISABLED
             };
-            let (_, hide, _) = widget_frame(ui, "EQUALIZER", Some(led), |_| {}, |ui| {
-                self.equalizer_widget_ui(ui)
-            });
+            let (_, hide, _) = widget_frame(
+                ui,
+                "EQUALIZER",
+                Some(led),
+                |_| {},
+                |_| {},
+                |ui| self.equalizer_widget_ui(ui),
+            );
             if hide {
                 self.show_eq = false;
                 self.persist_visibility();
@@ -348,10 +380,15 @@ impl RumpApp {
             RepeatMode::All => " · REPEAT ALL",
             RepeatMode::One => " · REPEAT ONE",
         };
+        let shuffle = if self.snapshot.shuffle {
+            " · SHUFFLE"
+        } else {
+            ""
+        };
         painter.text(
             egui::pos2(right_x, rect.bottom() - 5.0),
             egui::Align2::LEFT_BOTTOM,
-            format!("{status}{repeat}"),
+            format!("{status}{repeat}{shuffle}"),
             egui::FontId::monospace(9.0),
             LCD_DIM,
         );
@@ -415,6 +452,21 @@ impl RumpApp {
                 .clicked()
             {
                 send_cmd(&tx, "next", json!({}));
+            }
+            let shuffle_tip = if self.snapshot.shuffle {
+                "Shuffle: on (click to disable)"
+            } else {
+                "Shuffle: off (click to enable)"
+            };
+            if ui
+                .add(
+                    IconButton::new(Icon::Shuffle, btn)
+                        .active(self.snapshot.shuffle)
+                        .tooltip(shuffle_tip),
+                )
+                .clicked()
+            {
+                send_cmd(&tx, "shuffle", json!({ "enabled": !self.snapshot.shuffle }));
             }
             let repeat_icon = match self.snapshot.repeat {
                 RepeatMode::One => Icon::RepeatOne,
@@ -546,153 +598,155 @@ impl RumpApp {
         }
     }
 
-    pub(super) fn viz_ui(&mut self, ui: &mut egui::Ui) {
-        let track_id = self.snapshot.track.as_ref().map(|track| track.id.clone());
-        let settings = self
-            .viz_anim
-            .effective(&self.ui_state.visualizer, track_id.as_deref());
-        let (inner, painter) = match settings.engine {
-            VizEngine::Rump => self.viz_legacy_ui(ui),
-            VizEngine::Winamp => self.viz_winamp_ui(ui, &settings),
-            VizEngine::Milkdrop | VizEngine::Random => self.viz_milkdrop_ui(ui, &settings),
-        };
+    pub(super) fn lyrics_overlay_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        painter: &egui::Painter,
+        inner: egui::Rect,
+        scale: f32,
+    ) {
         let show_lyrics =
             self.show_lyrics
                 && self.snapshot.track.as_ref().is_some_and(|track| {
                     self.lyrics_track_id.as_deref() == Some(track.id.as_str())
                 });
-        if show_lyrics {
-            let position_ms = self.effective_position_ms();
-            let parsed = with_estimated_timing(&self.lyrics_parsed, self.snapshot.duration_ms);
-            if let Some(panel) = paint_lyrics_overlay(
-                ui,
+        if !show_lyrics {
+            return;
+        }
+        let position_ms = self.effective_position_ms();
+        let parsed = with_estimated_timing(&self.lyrics_parsed, self.snapshot.duration_ms);
+        if let Some(panel) = paint_lyrics_overlay(
+            ui,
+            painter,
+            inner,
+            &parsed,
+            position_ms,
+            &mut self.lyrics_anim,
+            scale,
+        ) && lyrics_full_button_ui(ui, panel, scale)
+        {
+            self.show_lyrics_window = true;
+            self.lyrics_window_active = None;
+        }
+        if self.lyrics_anim.transition.is_some() {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    pub(super) fn viz_ui(&mut self, ui: &mut egui::Ui) {
+        let settings = self.viz_settings.clone();
+        let size = egui::vec2(ui.available_width(), self.viz_content_height());
+        let fps = self.ui_state.visualizer.fps_widget;
+        let (inner, painter) =
+            render_visualizer(ui, size, &settings, &self.viz, &mut self.viz_anim, fps);
+        self.lyrics_overlay_ui(ui, &painter, inner, 1.0);
+    }
+}
+
+pub(super) fn render_visualizer(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    settings: &crate::visualizer::VisualizerSettings,
+    viz: &VizFrame,
+    runtime: &mut VisualizerRuntime,
+    fps: u32,
+) -> (egui::Rect, egui::Painter) {
+    match settings.engine {
+        VizEngine::Rump => paint_rump_visualizer(ui, size, viz),
+        VizEngine::Winamp => {
+            let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
+            let now = Instant::now();
+            runtime.advance(viz, settings, now);
+            let time = ui.input(|input| input.time);
+            crate::visualizer::paint_visualizer(&painter, response.rect, runtime, settings, time);
+            (response.rect.shrink(4.0), painter)
+        }
+        VizEngine::Milkdrop | VizEngine::Random => {
+            let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
+            let now = Instant::now();
+            crate::visualizer::paint_milkdrop(
                 &painter,
-                inner,
-                &parsed,
-                position_ms,
-                &mut self.lyrics_anim,
-            ) && lyrics_full_button_ui(ui, panel)
-            {
-                self.show_lyrics_window = true;
-            }
-            if self.lyrics_anim.transition.is_some() {
-                ui.ctx().request_repaint();
-            }
-        }
-    }
-
-    /// Original Rump visualizer: spectrum bars with an overlaid waveform.
-    fn viz_legacy_ui(&mut self, ui: &mut egui::Ui) -> (egui::Rect, egui::Painter) {
-        let height = self.viz_content_height();
-        let size = egui::vec2(ui.available_width(), height);
-        let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
-        let rect = response.rect;
-        painter.rect_filled(rect, 2.0, LCD_BG);
-        let inner = rect.shrink2(egui::vec2(8.0, 8.0));
-        let bands = &self.viz.bands;
-        if !bands.is_empty() {
-            let gap = 2.0_f32;
-            let bar_width =
-                ((inner.width() - gap * (bands.len() - 1) as f32) / bands.len() as f32).max(0.5);
-            let max_height = inner.height() * 0.82;
-            let base_y = inner.bottom();
-            for (index, &value) in bands.iter().enumerate() {
-                let value = value.clamp(0.0, 1.0);
-                let height = if value > 0.001 {
-                    (value * max_height).max(1.5)
-                } else {
-                    0.0
-                };
-                let x = inner.left() + index as f32 * (bar_width + gap);
-                let color = Color32::from_rgb(
-                    (70.0 + 185.0 * value) as u8,
-                    (225.0 - 90.0 * value) as u8,
-                    (130.0 + 90.0 * (1.0 - value)) as u8,
-                );
-                let bar = egui::Rect::from_min_max(
-                    egui::pos2(x, base_y - height),
-                    egui::pos2(x + bar_width, base_y),
-                );
-                painter.rect_filled(bar, 1.0, color);
-            }
-        }
-        let waveform = &self.viz.waveform;
-        if waveform.len() >= 2 {
-            let midline = inner.top() + inner.height() * 0.35;
-            let amplitude = inner.height() * 0.18;
-            let points: Vec<egui::Pos2> = waveform
-                .iter()
-                .enumerate()
-                .map(|(index, &sample)| {
-                    let x =
-                        inner.left() + inner.width() * index as f32 / (waveform.len() - 1) as f32;
-                    let y = midline - sample.clamp(-1.0, 1.0) * amplitude;
-                    egui::pos2(x, y)
-                })
-                .collect();
-            painter.add(egui::Shape::line(
-                points,
-                egui::Stroke::new(1.5, Color32::from_rgb(120, 220, 255)),
-            ));
-        }
-        let peak = self.viz.peak.clamp(0.0, 1.0);
-        if peak > 0.0 {
-            let y = inner.bottom() - peak * inner.height();
-            painter.line_segment(
-                [egui::pos2(inner.left(), y), egui::pos2(inner.right(), y)],
-                egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 90, 90, 140)),
+                response.rect,
+                runtime,
+                settings,
+                viz,
+                now,
+                fps,
             );
+            (response.rect.shrink(4.0), painter)
         }
-        painter.text(
-            inner.left_top() + egui::vec2(2.0, 0.0),
-            egui::Align2::LEFT_TOP,
-            format!("peak {:.2}", self.viz.peak),
-            egui::FontId::monospace(10.0),
-            Color32::from_rgba_unmultiplied(200, 210, 230, 150),
-        );
-        (inner, painter)
     }
+}
 
-    /// Winamp-style LED visualizer.
-    fn viz_winamp_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        settings: &crate::visualizer::VisualizerSettings,
-    ) -> (egui::Rect, egui::Painter) {
-        let size = egui::vec2(ui.available_width(), self.viz_content_height());
-        let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
-        let now = Instant::now();
-        self.viz_anim.advance(&self.viz, settings, now);
-        let time = ui.input(|input| input.time);
-        crate::visualizer::paint_visualizer(
-            &painter,
-            response.rect,
-            &self.viz_anim,
-            settings,
-            time,
-        );
-        let inner = response.rect.shrink(4.0);
-        (inner, painter)
+/// Original Rump visualizer: spectrum bars with an overlaid waveform.
+fn paint_rump_visualizer(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    viz: &VizFrame,
+) -> (egui::Rect, egui::Painter) {
+    let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
+    let rect = response.rect;
+    painter.rect_filled(rect, 2.0, LCD_BG);
+    let inner = rect.shrink2(egui::vec2(8.0, 8.0));
+    let bands = &viz.bands;
+    if !bands.is_empty() {
+        let gap = 2.0_f32;
+        let bar_width =
+            ((inner.width() - gap * (bands.len() - 1) as f32) / bands.len() as f32).max(0.5);
+        let max_height = inner.height() * 0.82;
+        let base_y = inner.bottom();
+        for (index, &value) in bands.iter().enumerate() {
+            let value = value.clamp(0.0, 1.0);
+            let height = if value > 0.001 {
+                (value * max_height).max(1.5)
+            } else {
+                0.0
+            };
+            let x = inner.left() + index as f32 * (bar_width + gap);
+            let color = Color32::from_rgb(
+                (70.0 + 185.0 * value) as u8,
+                (225.0 - 90.0 * value) as u8,
+                (130.0 + 90.0 * (1.0 - value)) as u8,
+            );
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(x, base_y - height),
+                egui::pos2(x + bar_width, base_y),
+            );
+            painter.rect_filled(bar, 1.0, color);
+        }
     }
-
-    /// Milkdrop-style animation visualizer.
-    fn viz_milkdrop_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        settings: &crate::visualizer::VisualizerSettings,
-    ) -> (egui::Rect, egui::Painter) {
-        let size = egui::vec2(ui.available_width(), self.viz_content_height());
-        let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
-        let now = Instant::now();
-        crate::visualizer::paint_milkdrop(
-            &painter,
-            response.rect,
-            &mut self.viz_anim,
-            settings,
-            &self.viz,
-            now,
-        );
-        let inner = response.rect.shrink(4.0);
-        (inner, painter)
+    let waveform = &viz.waveform;
+    if waveform.len() >= 2 {
+        let midline = inner.top() + inner.height() * 0.35;
+        let amplitude = inner.height() * 0.18;
+        let points: Vec<egui::Pos2> = waveform
+            .iter()
+            .enumerate()
+            .map(|(index, &sample)| {
+                let x = inner.left() + inner.width() * index as f32 / (waveform.len() - 1) as f32;
+                let y = midline - sample.clamp(-1.0, 1.0) * amplitude;
+                egui::pos2(x, y)
+            })
+            .collect();
+        painter.add(egui::Shape::line(
+            points,
+            egui::Stroke::new(1.5, Color32::from_rgb(120, 220, 255)),
+        ));
     }
+    let peak = viz.peak.clamp(0.0, 1.0);
+    if peak > 0.0 {
+        let y = inner.bottom() - peak * inner.height();
+        painter.line_segment(
+            [egui::pos2(inner.left(), y), egui::pos2(inner.right(), y)],
+            egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 90, 90, 140)),
+        );
+    }
+    painter.text(
+        inner.left_top() + egui::vec2(2.0, 0.0),
+        egui::Align2::LEFT_TOP,
+        format!("peak {:.2}", viz.peak),
+        egui::FontId::monospace(10.0),
+        Color32::from_rgba_unmultiplied(200, 210, 230, 150),
+    );
+    (inner, painter)
 }

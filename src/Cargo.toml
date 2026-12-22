@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -20,7 +20,7 @@ async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
-eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
 libc = "0.2"
 libloading = "0.8"
 md-5 = "0.10"
@@ -55,3 +55,6 @@ unimplemented = "warn"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[profile.dev.package.rump-ui]
+opt-level = 2

@@ -72,6 +72,10 @@ pub fn format_snapshot(snapshot: &PlayerSnapshot) -> String {
         }
     ));
     out.push_str(&format!("Repeat:    {}\n", snapshot.repeat.as_str()));
+    out.push_str(&format!(
+        "Shuffle:   {}\n",
+        if snapshot.shuffle { "on" } else { "off" }
+    ));
     let queue = match snapshot.queue_index {
         Some(index) => format!("{}/{}", index + 1, snapshot.queue_len),
         None => format!("- /{}", snapshot.queue_len),

@@ -80,6 +80,15 @@ pub trait MusicProvider: Send + Sync {
         Err(unsupported(self.id(), "playlist editing"))
     }
 
+    async fn remove_track_from_playlist(
+        &self,
+        _uid: &str,
+        _kind: &str,
+        _track: &Track,
+    ) -> Result<bool> {
+        Err(unsupported(self.id(), "playlist editing"))
+    }
+
     async fn user_artists(&self) -> Result<Vec<ArtistSummary>> {
         Err(unsupported(self.id(), "user artists"))
     }

@@ -53,6 +53,11 @@ enum Command {
     Volume { value: i64 },
     /// Set the repeat mode (off, all, one, toggle).
     Repeat { mode: String },
+    /// Toggle shuffled playback of the queue (on, off, toggle).
+    Shuffle {
+        #[arg(default_value = "toggle")]
+        state: String,
+    },
     /// Show the queue.
     Queue,
     /// Play the queue entry at a 1-based index.
@@ -187,6 +192,13 @@ fn execute(client: &mut IpcClient, command: Command) -> Result<Output> {
                 bail!("repeat mode must be one of: off, all, one, toggle");
             }
             action_snapshot(client, "repeat", json!({ "mode": mode }))?
+        }
+        Command::Shuffle { state } => {
+            let state = state.to_ascii_lowercase();
+            if !matches!(state.as_str(), "on" | "off" | "toggle") {
+                bail!("shuffle state must be one of: on, off, toggle");
+            }
+            action_snapshot(client, "shuffle", json!({ "value": state }))?
         }
         Command::Queue => {
             let queue_value = client.call("queue", json!({}))?;

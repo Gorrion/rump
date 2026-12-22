@@ -1,5 +1,5 @@
-use super::*;
 use super::text::{truncate, truncate_to_width};
+use super::*;
 
 /// Virtualized vertical list where the currently playing row may be taller
 /// than the rest, keeping row geometry consistent with scroll extents.
@@ -95,6 +95,7 @@ pub(super) fn widget_frame<R>(
     title: &str,
     led: Option<Color32>,
     header: impl FnOnce(&mut egui::Ui),
+    header_actions: impl FnOnce(&mut egui::Ui),
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> (R, bool, egui::Rect) {
     let mut hide = false;
@@ -126,6 +127,7 @@ pub(super) fn widget_frame<R>(
                 {
                     hide = true;
                 }
+                header_actions(ui);
             });
         });
         ui.add_space(1.0);
@@ -328,10 +330,7 @@ pub(super) fn paint_bold_button_text(
     font_size: f32,
 ) {
     let rect = row.rect;
-    let pos = egui::pos2(
-        rect.left() + ui.spacing().button_padding.x,
-        rect.center().y,
-    );
+    let pos = egui::pos2(rect.left() + ui.spacing().button_padding.x, rect.center().y);
     let font = egui::FontId::proportional(font_size);
     let painter = ui.painter().with_clip_rect(rect);
     painter.text(pos, egui::Align2::LEFT_CENTER, text, font.clone(), color);

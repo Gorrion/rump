@@ -95,14 +95,7 @@ impl WinMmOutput {
                 cb_size: 0,
             };
             let mut handle: Hwaveout = ptr::null_mut();
-            let rc = waveOutOpen(
-                &mut handle,
-                WAVE_MAPPER,
-                &format,
-                0,
-                0,
-                CALLBACK_NULL,
-            );
+            let rc = waveOutOpen(&mut handle, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL);
             if rc != 0 {
                 return Err(RumpError::Audio(format!(
                     "failed to open Windows audio output at {sample_rate} Hz (winmm error {rc})"

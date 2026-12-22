@@ -146,6 +146,42 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<D
             engine.set_repeat(mode)?;
             Ok(Reply::State(engine.snapshot()))
         }
+        "shuffle" => {
+            let enabled = match params
+                .get("enabled")
+                .or_else(|| params.get("value"))
+                .or_else(|| params.get("shuffle"))
+                .or_else(|| params.get("mode"))
+            {
+                None => !engine.snapshot().shuffle,
+                Some(Value::Bool(enabled)) => *enabled,
+                Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+                    "toggle" => !engine.snapshot().shuffle,
+                    "on" | "true" | "1" | "yes" => true,
+                    "off" | "false" | "0" | "no" => false,
+                    _ => {
+                        return Err(RumpError::Invalid(format!(
+                            "unknown shuffle state '{text}'"
+                        )));
+                    }
+                },
+                Some(_) => {
+                    return Err(RumpError::Invalid(
+                        "shuffle value must be a boolean or 'toggle'".into(),
+                    ));
+                }
+            };
+            engine.set_shuffle(enabled)?;
+            Ok(Reply::State(engine.snapshot()))
+        }
+        "remember_last_played" => {
+            let enabled = params
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| RumpError::Invalid("missing boolean parameter 'enabled'".into()))?;
+            engine.set_remember_last_played(enabled)?;
+            Ok(Reply::State(engine.snapshot()))
+        }
         "equalizer" | "eq" => {
             let mut next = engine.equalizer();
             let mut changed = false;
@@ -242,6 +278,14 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<D
                 engine.liked().await?;
             } else {
                 engine.load_liked().await?;
+            }
+            Ok(Reply::State(engine.snapshot()))
+        }
+        "disliked" | "dislike_list" => {
+            if params.bool("autoplay", true) {
+                engine.disliked().await?;
+            } else {
+                engine.load_disliked().await?;
             }
             Ok(Reply::State(engine.snapshot()))
         }
@@ -375,6 +419,11 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<D
         "dislike" | "setDislike" => {
             engine.dislike_current().await?;
             Ok(Reply::State(engine.snapshot()))
+        }
+        "undislike" | "dislike_remove" | "remove_disliked" => {
+            let tracks = params.tracks()?;
+            let removed = engine.remove_disliked(&tracks).await?;
+            Ok(Reply::Value(json!({ "removed": removed })))
         }
         "lyrics" | "lyric" => {
             let lyrics = engine.lyrics_current().await?;
@@ -550,6 +599,7 @@ pub fn snapshot_json(snapshot: &PlayerSnapshot) -> Value {
         "queueIndex": snapshot.queue_index,
         "queueLen": snapshot.queue_len,
         "repeat": snapshot.repeat.as_str(),
+        "shuffle": snapshot.shuffle,
         "source": snapshot.source,
         "error": snapshot.error,
         "audioBackend": snapshot.audio_backend,

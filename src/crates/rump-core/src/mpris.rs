@@ -192,6 +192,7 @@ async fn emit_properties_changed(
 struct PlayerState {
     playback_status: &'static str,
     loop_status: &'static str,
+    shuffle: bool,
     volume: f64,
     position_us: i64,
     metadata: HashMap<String, OwnedValue>,
@@ -202,6 +203,7 @@ impl PlayerState {
         Ok(Self {
             playback_status: playback_status_str(snapshot.status),
             loop_status: loop_status_str(snapshot.repeat),
+            shuffle: snapshot.shuffle,
             volume: volume_to_mpris(snapshot.volume),
             position_us: ms_to_us(snapshot.position_ms),
             metadata: build_metadata(snapshot)?,
@@ -212,6 +214,7 @@ impl PlayerState {
         let mut props = HashMap::new();
         props.insert("PlaybackStatus", Value::from(self.playback_status));
         props.insert("LoopStatus", Value::from(self.loop_status));
+        props.insert("Shuffle", Value::from(self.shuffle));
         props.insert("Volume", Value::from(self.volume));
         props.insert("Position", Value::from(self.position_us));
         props.insert("Metadata", Value::from(self.metadata.clone()));
@@ -226,6 +229,9 @@ fn diff_properties(old: &PlayerState, new: &PlayerState) -> HashMap<&'static str
     }
     if old.loop_status != new.loop_status {
         props.insert("LoopStatus", Value::from(new.loop_status));
+    }
+    if old.shuffle != new.shuffle {
+        props.insert("Shuffle", Value::from(new.shuffle));
     }
     if old.volume != new.volume {
         props.insert("Volume", Value::from(new.volume));
@@ -516,12 +522,12 @@ impl PlayerInterface {
 
     #[zbus(property)]
     fn shuffle(&self) -> bool {
-        false
+        self.engine.snapshot().shuffle
     }
 
     #[zbus(property)]
-    fn set_shuffle(&self, _shuffle: bool) -> fdo::Result<()> {
-        Ok(())
+    fn set_shuffle(&self, shuffle: bool) -> fdo::Result<()> {
+        self.engine.set_shuffle(shuffle).map_err(fdo_error)
     }
 
     #[zbus(property)]
@@ -737,6 +743,7 @@ mod tests {
             "123",
             "Track Title",
             vec!["Artist A".to_string(), "Artist B".to_string()],
+            None,
             Some("Album".to_string()),
             Some("456".to_string()),
             180_000,
@@ -794,6 +801,7 @@ mod tests {
         let old = PlayerState {
             playback_status: "Stopped",
             loop_status: "None",
+            shuffle: false,
             volume: 0.5,
             position_us: 0,
             metadata: build_metadata(&PlayerSnapshot::default()).expect("metadata"),
@@ -801,6 +809,7 @@ mod tests {
         let new = PlayerState {
             playback_status: "Playing",
             loop_status: "Playlist",
+            shuffle: true,
             volume: 0.6,
             position_us: 2_000_000,
             metadata: old.metadata.clone(),
@@ -808,6 +817,7 @@ mod tests {
         let changed = diff_properties(&old, &new);
         assert!(changed.contains_key("PlaybackStatus"));
         assert!(changed.contains_key("LoopStatus"));
+        assert!(changed.contains_key("Shuffle"));
         assert!(changed.contains_key("Volume"));
         assert!(changed.contains_key("Position"));
         assert!(!changed.contains_key("Metadata"));

@@ -125,6 +125,7 @@ impl RumpApp {
             settings_category_title(ui, self.settings_tab.label());
             match self.settings_tab {
                 SettingsTab::Interface => self.settings_interface_ui(ui, None),
+                SettingsTab::Playing => self.settings_playing_ui(ui, None),
                 SettingsTab::Visualizer => self.settings_visualizer_ui(ui, None),
                 SettingsTab::Hotkeys => self.settings_hotkeys_ui(ui, None),
                 SettingsTab::Yandex => self.settings_yandex_ui(ui),
@@ -146,6 +147,7 @@ impl RumpApp {
             settings_category_title(ui, tab.label());
             match tab {
                 SettingsTab::Interface => self.settings_interface_ui(ui, filter),
+                SettingsTab::Playing => self.settings_playing_ui(ui, filter),
                 SettingsTab::Visualizer => self.settings_visualizer_ui(ui, filter),
                 SettingsTab::Hotkeys => self.settings_hotkeys_ui(ui, filter),
                 SettingsTab::Yandex => self.settings_yandex_ui(ui),
@@ -163,6 +165,7 @@ impl RumpApp {
         }
         match tab {
             SettingsTab::Interface => terms_match(terms, SETTINGS_LANGUAGE_MATCH),
+            SettingsTab::Playing => terms_match(terms, SETTINGS_PLAYING_MATCH),
             SettingsTab::Visualizer => terms_match(terms, SETTINGS_VISUALIZER_MATCH),
             SettingsTab::Yandex => terms_match(terms, SETTINGS_YANDEX_MATCH),
             SettingsTab::Hotkeys => {
@@ -218,11 +221,29 @@ impl RumpApp {
         }
     }
 
-    pub(super) fn settings_visualizer_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        filter: Option<&[String]>,
-    ) {
+    pub(super) fn settings_playing_ui(&mut self, ui: &mut egui::Ui, filter: Option<&[String]>) {
+        let visible = filter.is_none_or(|terms| terms_match(terms, SETTINGS_PLAYING_MATCH));
+        if !visible {
+            return;
+        }
+        let options = [(true, "On"), (false, "Off")];
+        if let Some(value) = settings_choice_row(
+            ui,
+            "settings_remember_last_played",
+            "Remember last played song",
+            "Restore the song and playback position from your playlist on startup",
+            self.snapshot.remember_last_played,
+            &options,
+        ) {
+            send_cmd(
+                &self.command_tx,
+                "remember_last_played",
+                json!({ "enabled": value }),
+            );
+        }
+    }
+
+    pub(super) fn settings_visualizer_ui(&mut self, ui: &mut egui::Ui, filter: Option<&[String]>) {
         let mut visualizer = self.ui_state.visualizer.clone();
         let visible = |needle: &str| filter.is_none_or(|terms| terms_match(terms, needle));
 
@@ -244,8 +265,41 @@ impl RumpApp {
             }
         }
 
-        let show_milk_preset =
-            visible("Milkdrop preset animation Plasma Vortex Kaleido Static Random");
+        if visible(
+            "Frame rate FPS frames per second animation refresh rate CPU speed Widget Window",
+        ) {
+            let options = [
+                (12u32, "12 fps"),
+                (15, "15 fps"),
+                (24, "24 fps"),
+                (30, "30 fps"),
+                (60, "60 fps"),
+            ];
+            if let Some(value) = settings_choice_row(
+                ui,
+                "settings_viz_fps_widget",
+                "Widget frame rate",
+                "Animation rate in the main visualizer widget",
+                visualizer.fps_widget,
+                &options,
+            ) {
+                visualizer.fps_widget = value;
+            }
+            if let Some(value) = settings_choice_row(
+                ui,
+                "settings_viz_fps_window",
+                "Window frame rate",
+                "Animation rate in the detached visualizer window",
+                visualizer.fps_window,
+                &options,
+            ) {
+                visualizer.fps_window = value;
+            }
+        }
+
+        let show_milk_preset = visible(
+            "Milkdrop preset animation Plasma Vortex Kaleido Static Reaction Ooze Tides Pond Curve Drag Orbs Glow Matrix Fractal Random",
+        );
         let show_milk_palette = visible(
             "Milkdrop colors scheme palette Aurora Rainbow Fire Ocean Neon Mono Sunset Random",
         );
@@ -294,7 +348,8 @@ impl RumpApp {
         }
 
         let show_mode = visible("Mode Spectrum Oscilloscope Off display Random");
-        let show_palette = visible("Palette colors theme Classic Fire Ice Neon Matrix Amber Mono Sunset Random");
+        let show_palette =
+            visible("Palette colors theme Classic Fire Ice Neon Matrix Amber Mono Sunset Random");
         let show_coloring = visible("Bar style coloring Normal Fire Line Random");
         let show_bandwidth = visible("Bandwidth Wide Thin bars width Random");
         let show_peaks = visible("Peak markers dots peaks falling");
@@ -314,8 +369,10 @@ impl RumpApp {
             settings_section_title(ui, "Winamp visualizer");
         }
         if show_mode {
-            let mut options: Vec<(VizMode, &'static str)> =
-                VizMode::ALL.iter().map(|mode| (*mode, mode.label())).collect();
+            let mut options: Vec<(VizMode, &'static str)> = VizMode::ALL
+                .iter()
+                .map(|mode| (*mode, mode.label()))
+                .collect();
             options.push((VizMode::Random, VizMode::Random.label()));
             if let Some(value) = settings_choice_row(
                 ui,
@@ -444,11 +501,9 @@ impl RumpApp {
         if visible("Random new track song shuffle") {
             ui.add_space(2.0);
             ui.label(
-                egui::RichText::new(
-                    "Tip: values set to Random are re-picked on every new track.",
-                )
-                .weak()
-                .small(),
+                egui::RichText::new("Tip: values set to Random are re-picked on every new track.")
+                    .weak()
+                    .small(),
             );
         }
 
@@ -568,11 +623,7 @@ fn settings_choice_row<T: Copy + PartialEq>(
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 1.0);
             ui.label(egui::RichText::new(title).size(11.5));
             if !subtitle.is_empty() {
-                ui.label(
-                    egui::RichText::new(subtitle)
-                        .size(9.5)
-                        .color(MUTED_COLOR),
-                );
+                ui.label(egui::RichText::new(subtitle).size(9.5).color(MUTED_COLOR));
             }
         });
         let selected_label = options

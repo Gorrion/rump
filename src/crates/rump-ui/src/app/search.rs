@@ -1,7 +1,10 @@
-use super::*;
-use super::widgets::{tree_error_row, tree_expand_button, tree_icon, tree_indent, tree_label_button, tree_loading_row, tree_note_row, tree_song_row};
+use super::dialogs::song_row_interaction;
 use super::text::{is_current_track, track_display, truncate};
-use super::dialogs::{song_row_interaction};
+use super::widgets::{
+    tree_error_row, tree_expand_button, tree_icon, tree_indent, tree_label_button,
+    tree_loading_row, tree_note_row, tree_song_row,
+};
+use super::*;
 
 impl RumpApp {
     pub(super) fn start_search(&mut self) {
@@ -19,6 +22,74 @@ impl RumpApp {
             params: json!({ "query": query }),
             reply: Some(tx),
         });
+    }
+
+    pub(super) fn go_to_artist(&mut self, track: &Track) {
+        let Some(id) = track.artist_id.clone() else {
+            return;
+        };
+        let name = track
+            .artists
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Unknown artist".to_string());
+        self.open_search_entity(SearchResult {
+            kind: SearchResultKind::Artist,
+            id,
+            name,
+        });
+    }
+
+    pub(super) fn go_to_album(&mut self, track: &Track) {
+        let Some(id) = track.album_id.clone() else {
+            return;
+        };
+        let name = track
+            .album
+            .clone()
+            .unwrap_or_else(|| "Unknown album".to_string());
+        self.open_search_entity(SearchResult {
+            kind: SearchResultKind::Album,
+            id,
+            name,
+        });
+    }
+
+    fn open_search_entity(&mut self, result: SearchResult) {
+        self.tab = Tab::Search;
+        self.service = Service::Yandex;
+        self.search_rx = None;
+        self.searching = false;
+        self.search_error = None;
+        self.reset_search_tree();
+        self.search_query = result.name.clone();
+        self.search_tree_initialized = true;
+        let id = result.id.clone();
+        match result.kind {
+            SearchResultKind::Artist => {
+                self.search_tree_expanded
+                    .insert(SearchNodeKey::GroupArtists);
+                self.search_tree_expanded
+                    .insert(SearchNodeKey::Artist(id.clone()));
+                self.search_results = Some(SearchResponse {
+                    catalog: vec![result],
+                    tracks: Vec::new(),
+                    local: Vec::new(),
+                });
+                self.request_artist_albums(&id);
+            }
+            SearchResultKind::Album => {
+                self.search_tree_expanded.insert(SearchNodeKey::GroupAlbums);
+                self.search_tree_expanded
+                    .insert(SearchNodeKey::Album(id.clone()));
+                self.search_results = Some(SearchResponse {
+                    catalog: vec![result],
+                    tracks: Vec::new(),
+                    local: Vec::new(),
+                });
+                self.request_album_tracks(&id);
+            }
+        }
     }
 
     pub(super) fn reset_search_tree(&mut self) {
@@ -73,8 +144,7 @@ impl RumpApp {
                             };
                             self.album_tracks.insert(id.clone(), state);
                             if self.pending_album_select.as_deref() == Some(id.as_str()) {
-                                if let Some(LoadState::Loaded(tracks)) =
-                                    self.album_tracks.get(&id)
+                                if let Some(LoadState::Loaded(tracks)) = self.album_tracks.get(&id)
                                 {
                                     let len = tracks.len();
                                     self.selection.select_positions(
@@ -96,7 +166,8 @@ impl RumpApp {
                             self.artist_albums.insert(id, LoadState::Failed(message));
                         }
                         PendingLoadKind::AlbumTracks(id) => {
-                            self.album_tracks.insert(id.clone(), LoadState::Failed(message));
+                            self.album_tracks
+                                .insert(id.clone(), LoadState::Failed(message));
                             if self.pending_album_select.as_deref() == Some(id.as_str()) {
                                 self.pending_album_select = None;
                             }
@@ -179,11 +250,8 @@ impl RumpApp {
                 self.request_album_tracks(&id);
                 if let Some(LoadState::Loaded(tracks)) = self.album_tracks.get(&id) {
                     let len = tracks.len();
-                    self.selection.select_positions(
-                        &SelectionScope::AlbumTracks(id),
-                        0,
-                        0..len,
-                    );
+                    self.selection
+                        .select_positions(&SelectionScope::AlbumTracks(id), 0, 0..len);
                     self.pending_album_select = None;
                 } else {
                     self.pending_album_select = Some(id);
@@ -208,7 +276,11 @@ impl RumpApp {
         }
     }
 
-    pub(super) fn ensure_search_groups_expanded(&mut self, response: &SearchResponse, service: Service) {
+    pub(super) fn ensure_search_groups_expanded(
+        &mut self,
+        response: &SearchResponse,
+        service: Service,
+    ) {
         if self.search_tree_initialized {
             return;
         }
@@ -385,21 +457,10 @@ impl RumpApp {
                             let label = track_display(track);
                             let is_current = is_current_track(self.snapshot.track.as_ref(), track);
                             let is_selected = selection.is_selected(&scope, index);
-                            let row = tree_song_row(
-                                ui,
-                                1,
-                                &label,
-                                is_current,
-                                is_selected,
-                            );
-                            if song_row_interaction(
-                                ui,
-                                &row,
-                                selection,
-                                &scope,
-                                index,
-                                |p| response.tracks.get(p).cloned(),
-                            ) {
+                            let row = tree_song_row(ui, 1, &label, is_current, is_selected);
+                            if song_row_interaction(ui, &row, selection, &scope, index, |p| {
+                                response.tracks.get(p).cloned()
+                            }) {
                                 actions.push(SearchAction::PlayTracks {
                                     tracks: response.tracks.clone(),
                                     start: index,
@@ -443,14 +504,9 @@ impl RumpApp {
                     let is_current = is_current_track(self.snapshot.track.as_ref(), track);
                     let is_selected = selection.is_selected(&scope, index);
                     let row = tree_song_row(ui, 1, &track.title, is_current, is_selected);
-                    if song_row_interaction(
-                        ui,
-                        &row,
-                        selection,
-                        &scope,
-                        index,
-                        |p| response.local.get(p).cloned(),
-                    ) {
+                    if song_row_interaction(ui, &row, selection, &scope, index, |p| {
+                        response.local.get(p).cloned()
+                    }) {
                         actions.push(SearchAction::PlayTracks {
                             tracks: response.local.clone(),
                             start: index,
@@ -579,21 +635,10 @@ impl RumpApp {
                         let label = track_display(track);
                         let is_current = is_current_track(self.snapshot.track.as_ref(), track);
                         let is_selected = selection.is_selected(&scope, index);
-                        let row = tree_song_row(
-                            ui,
-                            depth + 1,
-                            &label,
-                            is_current,
-                            is_selected,
-                        );
-                        if song_row_interaction(
-                            ui,
-                            &row,
-                            selection,
-                            &scope,
-                            index,
-                            |p| tracks.get(p).cloned(),
-                        ) {
+                        let row = tree_song_row(ui, depth + 1, &label, is_current, is_selected);
+                        if song_row_interaction(ui, &row, selection, &scope, index, |p| {
+                            tracks.get(p).cloned()
+                        }) {
                             actions.push(SearchAction::PlayTracks {
                                 tracks: tracks.clone(),
                                 start: index,

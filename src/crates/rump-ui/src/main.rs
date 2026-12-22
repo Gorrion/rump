@@ -26,7 +26,7 @@ use rump_core::{Paths, Settings, default_socket_path};
 
 use crate::app::RumpApp;
 use crate::hotkeys::spawn_global_hotkeys;
-use crate::prefs::UiState;
+use crate::prefs::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, UiState};
 use crate::state::{
     Model, SharedModel, SpawnedDaemon, UiCommand, socket_connectable, spawn_command_thread,
     spawn_event_thread,
@@ -131,7 +131,7 @@ fn main() {
         .with_icon(Arc::new(brand::window_icon()))
         .with_position([24.0, 40.0])
         .with_inner_size(window_size)
-        .with_min_inner_size([300.0, 64.0]);
+        .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT]);
     if always_on_top {
         viewport = viewport.with_always_on_top();
     }

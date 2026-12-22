@@ -17,7 +17,12 @@ const LYRICS_SECRET: &str = "p93jhgh689SBReK6ghtw62";
 /// Android client UA required by the timed lyrics endpoint.
 const LYRICS_USER_AGENT: &str = "YandexMusicAndroid/24023621";
 
-pub(super) fn build_signed_stream_url(host: &str, path: &str, timestamp: &str, signature: &str) -> String {
+pub(super) fn build_signed_stream_url(
+    host: &str,
+    path: &str,
+    timestamp: &str,
+    signature: &str,
+) -> String {
     let trimmed_path = path.strip_prefix('/').unwrap_or(path);
     let seed = format!("{DOWNLOAD_SECRET}{trimmed_path}{signature}");
     let sign = md5_hex(seed.as_bytes());
@@ -74,6 +79,15 @@ pub(super) fn playlist_insert_diff(track_id: &str, album_id: &str, at: usize) ->
         "op": "insert",
         "at": at,
         "tracks": [{ "id": track_id, "albumId": album_id }],
+    }])
+    .to_string()
+}
+
+pub(super) fn playlist_delete_diff(from: usize, to: usize) -> String {
+    json!([{
+        "op": "delete",
+        "from": from,
+        "to": to,
     }])
     .to_string()
 }

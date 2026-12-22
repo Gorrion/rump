@@ -21,7 +21,12 @@ pub(super) fn measure_text(ui: &egui::Ui, text: &str, font: &egui::FontId) -> f3
 }
 
 /// Truncates `text` with a trailing `...` so it fits in `max_width` pixels.
-pub(super) fn truncate_to_width(ui: &egui::Ui, text: &str, font: &egui::FontId, max_width: f32) -> String {
+pub(super) fn truncate_to_width(
+    ui: &egui::Ui,
+    text: &str,
+    font: &egui::FontId,
+    max_width: f32,
+) -> String {
     if measure_text(ui, text, font) <= max_width {
         return text.to_string();
     }

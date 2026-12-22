@@ -13,33 +13,30 @@ use rump_core::{
 };
 use serde_json::{Value, json};
 
+use crate::app::dialogs::song_context_menu_ui;
+use crate::app::lyrics::{LyricsAnimation, ParsedLyrics};
+use crate::app::widgets::{apply_visuals, clamp_tooltip_width};
 use crate::equalizer::equalizer_ui;
 use crate::hotkeys::{self, HotkeyAction, IN_APP_HOTKEYS};
 use crate::icons::{Icon, IconButton, paint_icon};
-use crate::prefs::{Language, RecentWave, SelectedPlaylist, UiState};
-use crate::visualizer::{VizEngine, VisualizerRuntime};
-use crate::state::{
-    Notice, Reply, SharedModel, SpawnedDaemon, UiCommand, Versions, lock_model,
-};
+use crate::prefs::{Language, RecentWave, SelectedPlaylist, UiState, clamp_window_size};
+use crate::state::{Notice, Reply, SharedModel, SpawnedDaemon, UiCommand, Versions, lock_model};
 use crate::theme::*;
 use crate::tray::WindowAction;
-use crate::app::widgets::{apply_visuals, clamp_tooltip_width};
-use crate::app::dialogs::{song_context_menu_ui};
-use crate::app::lyrics::{LyricsAnimation, ParsedLyrics};
-
+use crate::visualizer::{VisualizerRuntime, VisualizerSettings, VizEngine};
 
 mod dialogs;
 mod lyrics;
 mod playlist;
 mod search;
 mod settings;
-mod text;
-mod toolbar;
-mod widgets;
-mod yandex;
 #[cfg(test)]
 mod tests;
-
+mod text;
+mod toolbar;
+mod viz_window;
+mod widgets;
+mod yandex;
 
 const PANEL_MARGIN: f32 = 0.0;
 const MIN_PLAYLIST_HEIGHT: f32 = 132.0;
@@ -62,7 +59,9 @@ const ROW_FONT_SIZE: f32 = 10.5;
 const CURRENT_ROW_FONT_SIZE: f32 = ROW_FONT_SIZE * CURRENT_ROW_SCALE;
 const SETTINGS_SIDEBAR_WIDTH: f32 = 136.0;
 const SETTINGS_LANGUAGE_MATCH: &str = "Language Interface interface language locale translation";
-const SETTINGS_VISUALIZER_MATCH: &str = "Visualizer Visualization Milkdrop Winamp Rump Butterchurn plasma vortex kaleido static psychedelic animation spectrum analyzer oscilloscope bars waveform peaks palette colors style animation falloff bandwidth random shuffle new track";
+const SETTINGS_PLAYING_MATCH: &str =
+    "Playing Playback Remember last played song position startup restore resume user playlist";
+const SETTINGS_VISUALIZER_MATCH: &str = "Visualizer Visualization Milkdrop Winamp Rump Butterchurn plasma vortex kaleido static reaction ooze tides pond curve drag orbs glow matrix fractal psychedelic animation spectrum analyzer oscilloscope bars waveform peaks palette colors style animation falloff bandwidth random shuffle new track fps frame rate frames per second speed cpu widget window";
 const SETTINGS_YANDEX_MATCH: &str =
     "Yandex Music YM account connected connection logout log out sign in token";
 const SETTINGS_IN_APP_HEADER: &str = "In-app (window focused)";
@@ -81,14 +80,16 @@ enum Tab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     Interface,
+    Playing,
     Visualizer,
     Hotkeys,
     Yandex,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Interface,
+        Self::Playing,
         Self::Visualizer,
         Self::Hotkeys,
         Self::Yandex,
@@ -97,6 +98,7 @@ impl SettingsTab {
     fn label(self) -> &'static str {
         match self {
             Self::Interface => "Interface",
+            Self::Playing => "Playing",
             Self::Visualizer => "Visualizer",
             Self::Hotkeys => "Hotkeys",
             Self::Yandex => "Yandex",
@@ -152,9 +154,9 @@ enum SearchAction {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum AddToPlaylistPending {
-    Add,
+    Add { uid: String, kind: String },
     Create,
 }
 
@@ -187,6 +189,9 @@ enum PlaylistDialogAction {
 enum SongContextMenuAction {
     AddToPlaylist,
     Wave,
+    GoToArtist,
+    GoToAlbum,
+    RemoveFromDisliked,
 }
 
 #[derive(Debug, Clone)]
@@ -278,11 +283,6 @@ impl SongSelectionState {
     }
 }
 
-
-
-
-
-
 pub struct RumpApp {
     socket: PathBuf,
     shared: SharedModel,
@@ -295,6 +295,8 @@ pub struct RumpApp {
     history: Vec<HistoryEntry>,
     viz: VizFrame,
     viz_anim: VisualizerRuntime,
+    viz_settings: VisualizerSettings,
+    viz_window_anim: VisualizerRuntime,
     connected: bool,
     connection_error: Option<String>,
     notices: VecDeque<Notice>,
@@ -320,6 +322,7 @@ pub struct RumpApp {
     playlists: Vec<PlaylistSummary>,
     playlists_rx: Option<Receiver<Reply>>,
     playlists_loaded: bool,
+    playlists_refresh_pending: bool,
     selected_playlist: Option<SelectedPlaylist>,
     playlist_filter: String,
     add_to_playlist: Option<AddToPlaylistDialog>,
@@ -329,8 +332,6 @@ pub struct RumpApp {
     restore_pending: bool,
     yandex_configured_seen: bool,
 
-
-
     seek_preview: Option<f32>,
     volume_preview: Option<u8>,
     show_controls: bool,
@@ -339,6 +340,7 @@ pub struct RumpApp {
     show_eq: bool,
     show_lyrics: bool,
     show_lyrics_window: bool,
+    show_viz_window: bool,
     show_settings: bool,
     settings_tab: SettingsTab,
     settings_filter: String,
@@ -359,6 +361,10 @@ pub struct RumpApp {
     last_window_size: Option<[f32; 2]>,
     pending_window_size: Option<[f32; 2]>,
     window_size_deadline: Option<Instant>,
+    window_fit_active: bool,
+    window_height_before_fit: Option<f32>,
+    last_fit_content_height: f32,
+    last_inner_size_request: Option<[f32; 2]>,
 
     window_rx: Receiver<WindowAction>,
     window_visible: bool,
@@ -398,6 +404,8 @@ impl RumpApp {
             history: Vec::new(),
             viz: VizFrame::default(),
             viz_anim: VisualizerRuntime::default(),
+            viz_settings: VisualizerSettings::default(),
+            viz_window_anim: VisualizerRuntime::default(),
             connected: false,
             connection_error: None,
             notices: VecDeque::new(),
@@ -421,6 +429,7 @@ impl RumpApp {
             playlists: Vec::new(),
             playlists_rx: None,
             playlists_loaded: false,
+            playlists_refresh_pending: false,
             selected_playlist,
             playlist_filter: String::new(),
             add_to_playlist: None,
@@ -438,6 +447,7 @@ impl RumpApp {
             show_eq,
             show_lyrics,
             show_lyrics_window: false,
+            show_viz_window: false,
             show_settings: false,
             settings_tab: SettingsTab::Interface,
             settings_filter: String::new(),
@@ -456,6 +466,10 @@ impl RumpApp {
             last_window_size: None,
             pending_window_size: None,
             window_size_deadline: None,
+            window_fit_active: false,
+            window_height_before_fit: None,
+            last_fit_content_height: 0.0,
+            last_inner_size_request: None,
             window_rx,
             window_visible: true,
             hotkeys,
@@ -552,26 +566,16 @@ impl RumpApp {
             self.fetch_playlists();
         }
         if self.connected && yandex && self.restore_pending {
-            self.restore_last_playlist();
+            if self.snapshot.track.is_some() {
+                self.restore_pending = false;
+            } else {
+                self.restore_last_playlist();
+            }
         }
 
         self.poll_lyrics();
         self.ensure_lyrics();
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     fn add_notice(&mut self, level: MessageLevel, text: impl Into<String>) {
         self.notices.push_back(Notice {
@@ -584,13 +588,8 @@ impl RumpApp {
         }
     }
 
-
-
-
-
-    fn track_window_size(&mut self, ctx: &egui::Context) {
-        let observed = ctx
-            .input(|input| input.viewport().inner_rect)
+    fn observed_window_size(ctx: &egui::Context) -> Option<[f32; 2]> {
+        ctx.input(|input| input.viewport().inner_rect)
             .map(|rect| [rect.width(), rect.height()])
             .filter(|size| size[0] >= 1.0 && size[1] >= 1.0)
             .or_else(|| {
@@ -599,7 +598,11 @@ impl RumpApp {
                 let rect = ctx.content_rect();
                 (rect.width() >= 1.0 && rect.height() >= 1.0)
                     .then_some([rect.width(), rect.height()])
-            });
+            })
+    }
+
+    fn track_window_size(&mut self, ctx: &egui::Context) {
+        let observed = Self::observed_window_size(ctx);
         if let Some(size) = observed {
             let changed = match self.last_window_size {
                 None => true,
@@ -631,6 +634,64 @@ impl RumpApp {
             .set_window_size(&self.ui_state_path, size[0], size[1]);
     }
 
+    fn request_inner_size(&mut self, ctx: &egui::Context, width: f32, height: f32) {
+        let size = [width.round(), height.round()];
+        if self.last_inner_size_request == Some(size) {
+            return;
+        }
+        self.last_inner_size_request = Some(size);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+            size[0], size[1],
+        )));
+    }
+
+    /// Without the playlist widget nothing stretches, so shrink the window to
+    /// the visible widgets instead of leaving empty background below them.
+    fn fit_window_to_content(&mut self, ctx: &egui::Context, content_height: f32) {
+        let viewport = ctx.input(|input| input.viewport().clone());
+        if viewport.minimized == Some(true)
+            || viewport.maximized == Some(true)
+            || viewport.fullscreen == Some(true)
+        {
+            return;
+        }
+        let Some([width, height]) = Self::observed_window_size(ctx) else {
+            return;
+        };
+        if let Some(requested) = self.last_inner_size_request
+            && (width - requested[0]).abs() <= 1.5
+            && (height - requested[1]).abs() <= 1.5
+        {
+            self.last_inner_size_request = None;
+        }
+        if !self.show_playlist {
+            if !self.window_fit_active {
+                self.window_fit_active = true;
+                self.window_height_before_fit = Some(height);
+            }
+            self.last_fit_content_height = content_height;
+            let target = clamp_window_size(width, content_height)[1].round();
+            if (height - target).abs() > 1.0 {
+                self.request_inner_size(ctx, width, target);
+            }
+        } else if self.window_fit_active {
+            self.window_fit_active = false;
+            let min_height = self.last_fit_content_height + 6.0 + MIN_PLAYLIST_HEIGHT;
+            let restored = self.window_height_before_fit.take().unwrap_or(0.0);
+            let target = clamp_window_size(width, restored.max(min_height))[1].round();
+            if (height - target).abs() > 1.0 {
+                self.request_inner_size(ctx, width, target);
+            }
+        } else if content_height > height + 1.5 {
+            // Showing widgets after a collapsed layout can overflow the window;
+            // grow so the playlist and other widgets are not clipped.
+            let target = clamp_window_size(width, content_height)[1].round();
+            if (height - target).abs() > 1.0 {
+                self.request_inner_size(ctx, width, target);
+            }
+        }
+    }
+
     fn persist_visibility(&mut self) {
         self.ui_state.set_visibility(
             &self.ui_state_path,
@@ -641,23 +702,6 @@ impl RumpApp {
             self.show_lyrics,
         );
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     fn apply_hotkey(&mut self, action: HotkeyAction) {
         let mut snapshot = self.snapshot.clone();
@@ -703,55 +747,23 @@ impl RumpApp {
         }
         ctx.request_repaint();
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 impl eframe::App for RumpApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.sync_model();
+        // Render the settings window before resolving visualizer settings so
+        // edits apply in the same frame instead of lagging behind by one frame.
+        self.settings_window(&ctx);
+        let track_id = self.snapshot.track.as_ref().map(|track| track.id.clone());
+        let previous_viz_settings = self.viz_settings.clone();
+        self.viz_settings = self
+            .viz_anim
+            .effective(&self.ui_state.visualizer, track_id.as_deref());
+        if self.viz_settings != previous_viz_settings {
+            ctx.request_repaint();
+        }
         clamp_tooltip_width(&ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.selection.clear();
@@ -761,26 +773,44 @@ impl eframe::App for RumpApp {
         }
         self.apply_window_actions(&ctx);
         let panel_frame = egui::Frame::new().inner_margin(PANEL_MARGIN);
+        let mut content_height = 0.0;
         egui::CentralPanel::default()
             .frame(panel_frame)
             .show(ui, |ui| {
-                ui.vertical(|ui| {
+                let content = ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                     ui.take_available_width();
                     self.toolbar_ui(ui);
                     self.widgets_ui(ui);
                 });
+                content_height = content.response.rect.height();
             });
+        self.fit_window_to_content(&ctx, content_height);
         self.add_to_playlist_window(&ctx);
-        self.settings_window(&ctx);
         self.lyrics_window(&ctx);
-        if let Some((action, tracks)) = song_context_menu_ui(&ctx) {
+        self.viz_window(&ctx);
+        if let Some((action, tracks)) =
+            song_context_menu_ui(&ctx, &self.snapshot.disliked_track_ids)
+        {
             match action {
                 SongContextMenuAction::AddToPlaylist => self.open_add_to_playlist(&tracks),
                 SongContextMenuAction::Wave => {
                     if let Some(track) = tracks.first() {
                         self.start_wave_by_track(track);
                     }
+                }
+                SongContextMenuAction::GoToArtist => {
+                    if let Some(track) = tracks.first() {
+                        self.go_to_artist(track);
+                    }
+                }
+                SongContextMenuAction::GoToAlbum => {
+                    if let Some(track) = tracks.first() {
+                        self.go_to_album(track);
+                    }
+                }
+                SongContextMenuAction::RemoveFromDisliked => {
+                    send_cmd(&self.command_tx, "undislike", json!({ "tracks": tracks }));
                 }
             }
         }
@@ -800,15 +830,41 @@ impl eframe::App for RumpApp {
                 .as_ref()
                 .is_some_and(|dialog| dialog.pending.is_some());
         let engine = self.viz_anim.resolved_engine(&self.ui_state.visualizer);
-        let winamp_animating = self.show_viz
-            && engine == VizEngine::Winamp
-            && (active || self.viz_anim.is_animating());
-        let milkdrop_animating = self.show_viz && engine == VizEngine::Milkdrop;
-        if winamp_animating {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        } else if milkdrop_animating {
-            let millis = if active { 33 } else { 50 };
-            ctx.request_repaint_after(Duration::from_millis(millis));
+        let widget_interval = self.ui_state.visualizer.widget_frame_interval();
+        let window_interval = self.ui_state.visualizer.window_frame_interval();
+        let mut viz_interval: Option<Duration> = None;
+        let mut schedule = |interval: Duration| {
+            viz_interval = Some(viz_interval.map_or(interval, |current| current.min(interval)));
+        };
+        match engine {
+            VizEngine::Winamp => {
+                if self.show_viz && (active || self.viz_anim.is_animating()) {
+                    schedule(widget_interval);
+                }
+                if self.show_viz_window && (active || self.viz_window_anim.is_animating()) {
+                    schedule(window_interval);
+                }
+            }
+            VizEngine::Milkdrop => {
+                if self.show_viz {
+                    schedule(if active {
+                        widget_interval
+                    } else {
+                        widget_interval.max(Duration::from_millis(50))
+                    });
+                }
+                if self.show_viz_window {
+                    schedule(if active {
+                        window_interval
+                    } else {
+                        window_interval.max(Duration::from_millis(50))
+                    });
+                }
+            }
+            _ => {}
+        }
+        if let Some(interval) = viz_interval {
+            ctx.request_repaint_after(interval);
         } else if active || busy {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
@@ -824,8 +880,9 @@ impl Drop for RumpApp {
     fn drop(&mut self) {
         self.flush_window_size();
         self.persist_visibility();
-        // Closing the UI must silence an independently running daemon as well.
-        let _ = rump_core::call_discard(&self.socket, "stop", &Value::Null);
+        // Closing the UI must silence an independently running daemon as well,
+        // but pause (not stop) so the current track stays selected on reopen.
+        let _ = rump_core::call_discard(&self.socket, "pause", &Value::Null);
         // Explicitly drop the spawned daemon first so it shuts down before the rest of the UI.
         self.spawned_daemon.take();
     }
@@ -838,37 +895,3 @@ fn send_cmd(tx: &Sender<UiCommand>, action: &str, params: Value) {
         reply: None,
     });
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

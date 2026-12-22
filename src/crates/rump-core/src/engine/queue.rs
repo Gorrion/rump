@@ -3,21 +3,74 @@ use super::*;
 impl Inner {
     /// Replaces the queue without starting playback.
     pub(super) fn load_tracks(&self, tracks: Vec<Track>, source: &str) -> Result<()> {
+        self.load_tracks_with_origin(tracks, source, None)
+    }
+
+    pub(super) fn load_playlist_tracks(
+        &self,
+        tracks: Vec<Track>,
+        uid: &str,
+        kind: &str,
+    ) -> Result<()> {
+        self.load_tracks_with_origin(tracks, "playlist", Some(PlaylistOrigin::new(uid, kind)))
+    }
+
+    fn load_tracks_with_origin(
+        &self,
+        tracks: Vec<Track>,
+        source: &str,
+        playlist: Option<PlaylistOrigin>,
+    ) -> Result<()> {
         if tracks.is_empty() {
             return Err(RumpError::Invalid("no tracks to load".into()));
         }
-        self.replace_queue(tracks, 0, Some(source.to_string()));
-        let stopped = {
+        let mut stop_audio = false;
+        let reset_transport = {
             let mut state = self.lock_state();
             state.error = None;
-            if state.status == PlaybackStatus::Stopped {
-                state.current = None;
-                true
-            } else {
+            if state.transient.is_some() && state.status != PlaybackStatus::Stopped {
+                // Reload the queue without interrupting Search/History playback:
+                // navigation must stay inside the transient list.
+                state.radio_generation = state.radio_generation.wrapping_add(1);
+                state.queue.set(tracks, None);
+                state.queue_playlist = playlist;
                 false
+            } else {
+                let playing = state.status != PlaybackStatus::Stopped;
+                let current_index = if playing {
+                    state
+                        .current
+                        .as_ref()
+                        .and_then(|current| tracks.iter().position(|track| track.id == current.id))
+                } else {
+                    None
+                };
+                let stop_current = playing && current_index.is_none();
+                state.radio_generation = state.radio_generation.wrapping_add(1);
+                state.transient = None;
+                state.queue.set(tracks, Some(current_index.unwrap_or(0)));
+                state.source = Some(source.to_string());
+                state.queue_playlist = playlist;
+                state.reset_shuffle_for_active();
+                if stop_current {
+                    // The playing track is no longer part of the reloaded list.
+                    state.playback_id = self.next_playback_id();
+                    state.status = PlaybackStatus::Stopped;
+                    state.current = None;
+                    stop_audio = true;
+                    true
+                } else if !playing {
+                    state.current = None;
+                    true
+                } else {
+                    false
+                }
             }
         };
-        if stopped {
+        if stop_audio {
+            self.send(AudioCommand::Stop);
+        }
+        if reset_transport {
             self.progress.reset();
             self.tap.reset();
         }
@@ -26,15 +79,28 @@ impl Inner {
         Ok(())
     }
 
-    pub(super) fn replace_queue(&self, tracks: Vec<Track>, start_index: usize, source: Option<String>) {
+    pub(super) fn replace_queue(
+        &self,
+        tracks: Vec<Track>,
+        start_index: usize,
+        source: Option<String>,
+        playlist: Option<PlaylistOrigin>,
+    ) {
         let mut state = self.lock_state();
         state.radio_generation = state.radio_generation.wrapping_add(1);
         state.transient = None;
         state.queue.set(tracks, Some(start_index));
         state.source = source;
+        state.queue_playlist = playlist;
+        state.reset_shuffle_for_active();
     }
 
-    pub(super) fn replace_transient(&self, tracks: Vec<Track>, start_index: usize, source: Option<String>) {
+    pub(super) fn replace_transient(
+        &self,
+        tracks: Vec<Track>,
+        start_index: usize,
+        source: Option<String>,
+    ) {
         let mut state = self.lock_state();
         state.radio_generation = state.radio_generation.wrapping_add(1);
         let mut list = Queue::new();
@@ -42,30 +108,61 @@ impl Inner {
         state.transient = Some(list);
         state.source = source;
         state.queue.set_current(None);
+        state.reset_shuffle_for_active();
     }
 
     pub(super) fn append_tracks(&self, tracks: Vec<Track>) -> Result<usize> {
         if tracks.is_empty() {
             return Ok(0);
         }
-        let added = self.lock_state().queue.append(tracks);
+        let added = {
+            let mut state = self.lock_state();
+            let old_len = state.queue.len();
+            let added = state.queue.append(tracks);
+            let new_len = state.queue.len();
+            if state.transient.is_none() && state.shuffle {
+                state.shuffle_cursor.on_append(old_len, new_len);
+            }
+            added
+        };
         self.emit_queue();
         self.emit_state();
         Ok(added)
     }
 
     pub(super) async fn queue_remove(&self, index: usize) -> Result<()> {
-        let was_current = {
+        let (removed, was_current, playlist) = {
             let mut state = self.lock_state();
             let was_current = state.queue.current_index() == Some(index);
-            state.queue.remove(index)?;
-            was_current
+            let old_len = state.queue.len();
+            let removed = state.queue.remove(index)?;
+            if state.transient.is_none() && state.shuffle {
+                state.shuffle_cursor.on_remove(old_len, index);
+            }
+            let playlist = state.queue_playlist.clone();
+            (removed, was_current, playlist)
         };
         if was_current {
             self.stop().await;
         }
         self.emit_queue();
         self.emit_state();
+        if let Some(playlist) = playlist
+            && yandex_id_of(&removed).is_some()
+        {
+            let saved = self
+                .yandex
+                .remove_track_from_playlist(&playlist.uid, &playlist.kind, &removed)
+                .await
+                .map_err(|err| {
+                    RumpError::Provider(format!(
+                        "removed from queue, but failed to update playlist: {err}"
+                    ))
+                })?;
+            if saved {
+                self.emit_message(MessageLevel::Info, "Removed from playlist");
+            }
+        }
         Ok(())
     }
 }
