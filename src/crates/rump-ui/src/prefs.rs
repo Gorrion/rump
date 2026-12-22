@@ -4,6 +4,8 @@ use rump_core::Paths;
 use rump_core::settings::atomic_write;
 use serde::{Deserialize, Serialize};
 
+use crate::visualizer::VisualizerSettings;
+
 /// Playlist selected in the Yandex service dropdown (also persisted between runs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -110,6 +112,8 @@ pub struct UiState {
     pub show_eq: bool,
     /// Whether lyrics are shown in the visualizer.
     pub show_lyrics: bool,
+    /// Visualizer engine and Winamp-style visualizer options.
+    pub visualizer: VisualizerSettings,
     /// Last song-seeded waves, most recent first.
     pub recent_waves: Vec<RecentWave>,
 }
@@ -126,6 +130,7 @@ impl Default for UiState {
             show_viz: true,
             show_eq: false,
             show_lyrics: false,
+            visualizer: VisualizerSettings::default(),
             recent_waves: Vec::new(),
         }
     }
@@ -229,6 +234,20 @@ impl UiState {
             .retain(|existing| existing.track_id != wave.track_id);
         self.recent_waves.insert(0, wave);
         self.recent_waves.truncate(RECENT_WAVES_LIMIT);
+        if let Err(err) = self.save(path) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to save UI state"
+            );
+        }
+    }
+
+    pub fn set_visualizer(&mut self, path: &Path, visualizer: VisualizerSettings) {
+        if self.visualizer == visualizer {
+            return;
+        }
+        self.visualizer = visualizer;
         if let Err(err) = self.save(path) {
             tracing::warn!(
                 path = %path.display(),
@@ -419,6 +438,40 @@ mod tests {
         assert!(loaded.show_viz);
         assert!(loaded.show_eq);
         assert!(!loaded.show_lyrics);
+    }
+
+    #[test]
+    fn visualizer_settings_roundtrip_and_defaults() {
+        use crate::visualizer::{
+            MilkPaletteId, MilkPreset, VizBandwidth, VizColoring, VizEngine, VizMode, VizOscStyle,
+            VizPaletteId,
+        };
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("ui-state.json");
+        let defaults = UiState::default();
+        assert_eq!(defaults.visualizer.engine, VizEngine::Random);
+        assert_eq!(defaults.visualizer.mode, VizMode::Random);
+        assert_eq!(defaults.visualizer.palette, VizPaletteId::Random);
+        assert_eq!(defaults.visualizer.coloring, VizColoring::Random);
+        assert_eq!(defaults.visualizer.osc_style, VizOscStyle::Random);
+        assert_eq!(defaults.visualizer.bandwidth, VizBandwidth::Random);
+        assert_eq!(defaults.visualizer.milk_preset, MilkPreset::Random);
+        assert_eq!(defaults.visualizer.milk_palette, MilkPaletteId::Random);
+
+        let legacy = dir.path().join("legacy.json");
+        std::fs::write(&legacy, r#"{"show_eq":true}"#).expect("write");
+        assert_eq!(UiState::load(&legacy).visualizer, defaults.visualizer);
+
+        let mut state = UiState::default();
+        let mut settings = state.visualizer.clone();
+        settings.engine = VizEngine::Winamp;
+        settings.mode = VizMode::Oscilloscope;
+        settings.palette = VizPaletteId::Neon;
+        settings.milk_preset = crate::visualizer::MilkPreset::Kaleido;
+        settings.milk_palette = crate::visualizer::MilkPaletteId::Neon;
+        state.set_visualizer(&path, settings.clone());
+        assert_eq!(UiState::load(&path).visualizer, settings);
     }
 
     #[test]

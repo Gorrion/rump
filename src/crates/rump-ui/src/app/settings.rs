@@ -1,4 +1,8 @@
 use super::*;
+use crate::visualizer::{
+    MilkPaletteId, MilkPreset, VizBandwidth, VizColoring, VizEngine, VizFalloff, VizMode,
+    VizOscStyle, VizPaletteId,
+};
 
 impl RumpApp {
     pub(super) fn settings_window(&mut self, ctx: &egui::Context) {
@@ -121,6 +125,7 @@ impl RumpApp {
             settings_category_title(ui, self.settings_tab.label());
             match self.settings_tab {
                 SettingsTab::Interface => self.settings_interface_ui(ui, None),
+                SettingsTab::Visualizer => self.settings_visualizer_ui(ui, None),
                 SettingsTab::Hotkeys => self.settings_hotkeys_ui(ui, None),
                 SettingsTab::Yandex => self.settings_yandex_ui(ui),
             }
@@ -141,6 +146,7 @@ impl RumpApp {
             settings_category_title(ui, tab.label());
             match tab {
                 SettingsTab::Interface => self.settings_interface_ui(ui, filter),
+                SettingsTab::Visualizer => self.settings_visualizer_ui(ui, filter),
                 SettingsTab::Hotkeys => self.settings_hotkeys_ui(ui, filter),
                 SettingsTab::Yandex => self.settings_yandex_ui(ui),
             }
@@ -157,6 +163,7 @@ impl RumpApp {
         }
         match tab {
             SettingsTab::Interface => terms_match(terms, SETTINGS_LANGUAGE_MATCH),
+            SettingsTab::Visualizer => terms_match(terms, SETTINGS_VISUALIZER_MATCH),
             SettingsTab::Yandex => terms_match(terms, SETTINGS_YANDEX_MATCH),
             SettingsTab::Hotkeys => {
                 let in_app = terms_match(terms, SETTINGS_IN_APP_HEADER)
@@ -208,6 +215,246 @@ impl RumpApp {
                     self.ui_state.set_language(&self.ui_state_path, language);
                 }
             });
+        }
+    }
+
+    pub(super) fn settings_visualizer_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        filter: Option<&[String]>,
+    ) {
+        let mut visualizer = self.ui_state.visualizer.clone();
+        let visible = |needle: &str| filter.is_none_or(|terms| terms_match(terms, needle));
+
+        if visible("Visualizer engine style Milkdrop Winamp Rump choose Random") {
+            let mut options: Vec<(VizEngine, &'static str)> = VizEngine::ALL
+                .iter()
+                .map(|engine| (*engine, engine.label()))
+                .collect();
+            options.push((VizEngine::Random, VizEngine::Random.label()));
+            if let Some(value) = settings_choice_row(
+                ui,
+                "settings_viz_engine",
+                "Visualizer",
+                visualizer.engine.description(),
+                visualizer.engine,
+                &options,
+            ) {
+                visualizer.engine = value;
+            }
+        }
+
+        let show_milk_preset =
+            visible("Milkdrop preset animation Plasma Vortex Kaleido Static Random");
+        let show_milk_palette = visible(
+            "Milkdrop colors scheme palette Aurora Rainbow Fire Ocean Neon Mono Sunset Random",
+        );
+        if show_milk_preset || show_milk_palette {
+            ui.add_space(4.0);
+            settings_section_title(ui, "Milkdrop visualizer");
+        }
+        if show_milk_preset {
+            let mut options: Vec<(MilkPreset, &'static str)> = MilkPreset::ALL
+                .iter()
+                .map(|preset| (*preset, preset.label()))
+                .collect();
+            options.push((MilkPreset::Random, MilkPreset::Random.label()));
+            if let Some(value) = settings_choice_row(
+                ui,
+                "settings_viz_milk_preset",
+                "Preset",
+                visualizer.milk_preset.description(),
+                visualizer.milk_preset,
+                &options,
+            ) {
+                visualizer.milk_preset = value;
+            }
+        }
+        if show_milk_palette {
+            let mut options: Vec<(MilkPaletteId, &'static str)> = MilkPaletteId::ALL
+                .iter()
+                .map(|palette| (*palette, palette.label()))
+                .collect();
+            options.push((MilkPaletteId::Random, MilkPaletteId::Random.label()));
+            let subtitle = if visualizer.milk_palette == MilkPaletteId::Random {
+                "New random color scheme on every new track"
+            } else {
+                "Animated palette ramp for Milkdrop presets"
+            };
+            if let Some(value) = settings_choice_row(
+                ui,
+                "settings_viz_milk_palette",
+                "Color scheme",
+                subtitle,
+                visualizer.milk_palette,
+                &options,
+            ) {
+                visualizer.milk_palette = value;
+            }
+        }
+
+        let show_mode = visible("Mode Spectrum Oscilloscope Off display Random");
+        let show_palette = visible("Palette colors theme Classic Fire Ice Neon Matrix Amber Mono Sunset Random");
+        let show_coloring = visible("Bar style coloring Normal Fire Line Random");
+        let show_bandwidth = visible("Bandwidth Wide Thin bars width Random");
+        let show_peaks = visible("Peak markers dots peaks falling");
+        let show_osc_style = visible("Oscilloscope trace style Lines Solid Dots waveform Random");
+        let show_falloff = visible("Analyzer falloff speed bar decay animation");
+        let show_peak_falloff = visible("Peak falloff speed marker decay animation");
+        let any_winamp = show_mode
+            || show_palette
+            || show_coloring
+            || show_bandwidth
+            || show_peaks
+            || show_osc_style
+            || show_falloff
+            || show_peak_falloff;
+        if any_winamp {
+            ui.add_space(4.0);
+            settings_section_title(ui, "Winamp visualizer");
+        }
+        if show_mode {
+            let mut options: Vec<(VizMode, &'static str)> =
+                VizMode::ALL.iter().map(|mode| (*mode, mode.label())).collect();
+            options.push((VizMode::Random, VizMode::Random.label()));
+            if let Some(value) = settings_choice_row(
+                ui,
+                "settings_viz_mode",
+                "Mode",
+                "Spectrum analyzer, oscilloscope, or off",
+                visualizer.mode,
+                &options,
+            ) {
+                visualizer.mode = value;
+            }
+        }
+        if show_palette {
+            let mut options: Vec<(VizPaletteId, &'static str)> = VizPaletteId::ALL
+                .iter()
+                .map(|palette| (*palette, palette.label()))
+                .collect();
+            options.push((VizPaletteId::Random, VizPaletteId::Random.label()));
+            if let Some(value) = settings_choice_row(
+                ui,
+                "settings_viz_palette",
+                "Color palette",
+                "LED colors for bars, scope, and peaks",
+                visualizer.palette,
+                &options,
+            ) {
+                visualizer.palette = value;
+            }
+        }
+        if show_coloring {
+            let mut options: Vec<(VizColoring, &'static str)> = VizColoring::ALL
+                .iter()
+                .map(|coloring| (*coloring, coloring.label()))
+                .collect();
+            options.push((VizColoring::Random, VizColoring::Random.label()));
+            if let Some(value) = settings_choice_row(
+                ui,
+                "settings_viz_coloring",
+                "Bar style",
+                "Classic gradient, hot fire tips, or thin lines",
+                visualizer.coloring,
+                &options,
+            ) {
+                visualizer.coloring = value;
+            }
+        }
+        if show_bandwidth {
+            let mut options: Vec<(VizBandwidth, &'static str)> = VizBandwidth::ALL
+                .iter()
+                .map(|bandwidth| (*bandwidth, bandwidth.label()))
+                .collect();
+            options.push((VizBandwidth::Random, VizBandwidth::Random.label()));
+            if let Some(value) = settings_choice_row(
+                ui,
+                "settings_viz_bandwidth",
+                "Bandwidth",
+                "Wide chunky bars or thin individual bars",
+                visualizer.bandwidth,
+                &options,
+            ) {
+                visualizer.bandwidth = value;
+            }
+        }
+        if show_peaks {
+            let options = [(true, "On"), (false, "Off")];
+            if let Some(value) = settings_choice_row(
+                ui,
+                "settings_viz_peaks",
+                "Peak markers",
+                "Falling peak dots above each bar",
+                visualizer.peaks,
+                &options,
+            ) {
+                visualizer.peaks = value;
+            }
+        }
+        if show_osc_style {
+            let mut options: Vec<(VizOscStyle, &'static str)> = VizOscStyle::ALL
+                .iter()
+                .map(|style| (*style, style.label()))
+                .collect();
+            options.push((VizOscStyle::Random, VizOscStyle::Random.label()));
+            if let Some(value) = settings_choice_row(
+                ui,
+                "settings_viz_osc_style",
+                "Oscilloscope trace",
+                "Connected lines, solid fill, or dots",
+                visualizer.osc_style,
+                &options,
+            ) {
+                visualizer.osc_style = value;
+            }
+        }
+        if show_falloff {
+            let options: Vec<(VizFalloff, &'static str)> = VizFalloff::ALL
+                .iter()
+                .map(|falloff| (*falloff, falloff.label()))
+                .collect();
+            if let Some(value) = settings_choice_row(
+                ui,
+                "settings_viz_falloff",
+                "Analyzer falloff",
+                "How quickly spectrum bars fall",
+                visualizer.falloff,
+                &options,
+            ) {
+                visualizer.falloff = value;
+            }
+        }
+        if show_peak_falloff {
+            let options: Vec<(VizFalloff, &'static str)> = VizFalloff::ALL
+                .iter()
+                .map(|falloff| (*falloff, falloff.label()))
+                .collect();
+            if let Some(value) = settings_choice_row(
+                ui,
+                "settings_viz_peak_falloff",
+                "Peak falloff",
+                "How quickly peak markers drop",
+                visualizer.peak_falloff,
+                &options,
+            ) {
+                visualizer.peak_falloff = value;
+            }
+        }
+        if visible("Random new track song shuffle") {
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(
+                    "Tip: values set to Random are re-picked on every new track.",
+                )
+                .weak()
+                .small(),
+            );
+        }
+
+        if visualizer != self.ui_state.visualizer {
+            self.ui_state
+                .set_visualizer(&self.ui_state_path, visualizer);
         }
     }
 
@@ -305,6 +552,45 @@ impl RumpApp {
             }
         }
     }
+}
+
+fn settings_choice_row<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    title: &str,
+    subtitle: &str,
+    current: T,
+    options: &[(T, &'static str)],
+) -> Option<T> {
+    let mut selected = current;
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 1.0);
+            ui.label(egui::RichText::new(title).size(11.5));
+            if !subtitle.is_empty() {
+                ui.label(
+                    egui::RichText::new(subtitle)
+                        .size(9.5)
+                        .color(MUTED_COLOR),
+                );
+            }
+        });
+        let selected_label = options
+            .iter()
+            .find(|(value, _)| *value == current)
+            .map(|(_, label)| *label)
+            .unwrap_or_default();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(id_salt)
+                .selected_text(selected_label)
+                .show_ui(ui, |ui| {
+                    for &(value, label) in options {
+                        ui.selectable_value(&mut selected, value, label);
+                    }
+                });
+        });
+    });
+    (selected != current).then_some(selected)
 }
 
 pub(super) fn terms_match(terms: &[String], haystack: &str) -> bool {

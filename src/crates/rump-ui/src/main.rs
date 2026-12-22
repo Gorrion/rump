@@ -15,6 +15,7 @@ mod tray;
 #[cfg(not(target_os = "linux"))]
 #[path = "tray_stub.rs"]
 mod tray;
+mod visualizer;
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -62,9 +63,38 @@ fn init_tracing() {
         .try_init();
 }
 
+/// NVIDIA's Wayland explicit-sync present path leaks host memory on every swap
+/// (one libwayland-client event closure per frame). Disabling it falls back to
+/// implicit sync and stops the leak; re-exec once so the driver sees the variable
+/// before EGL initializes.
+#[cfg(target_os = "linux")]
+fn apply_nvidia_wayland_workaround() {
+    use std::ffi::OsString;
+    use std::os::unix::process::CommandExt;
+
+    let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
+    if !on_wayland
+        || std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_some()
+        || !std::path::Path::new("/proc/driver/nvidia/version").exists()
+    {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let err = std::process::Command::new(exe)
+        .args(args)
+        .env("__NV_DISABLE_EXPLICIT_SYNC", "1")
+        .exec();
+    tracing::warn!(error = %err, "failed to enable NVIDIA Wayland explicit-sync workaround");
+}
+
 fn main() {
     init_tracing();
     let args = Args::parse();
+    #[cfg(target_os = "linux")]
+    apply_nvidia_wayland_workaround();
     #[cfg(target_os = "linux")]
     desktop::ensure_desktop_entry();
     let socket = args.socket.unwrap_or_else(default_socket_path);

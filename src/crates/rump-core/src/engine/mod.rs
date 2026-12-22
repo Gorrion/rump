@@ -219,24 +219,28 @@ impl Engine {
             let mut ticker = tokio::time::interval(VIZ_TICK);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut ticks: u32 = 0;
+            let mut last_viz: Option<VizFrame> = None;
             loop {
                 ticker.tick().await;
                 let Some(inner) = weak.upgrade() else {
                     break;
                 };
+                let active = matches!(
+                    lock(&inner.state).status,
+                    PlaybackStatus::Playing | PlaybackStatus::Loading
+                );
                 if inner.events.receiver_count() > 0 {
                     let frame = inner.tap.snapshot();
-                    let _ = inner.events.send(Event::Viz(frame));
+                    // Stay silent while idle so subscribers (including the UI) do not
+                    // repaint at 25 Hz for unchanged silent frames.
+                    if active || last_viz.as_ref() != Some(&frame) {
+                        let _ = inner.events.send(Event::Viz(frame.clone()));
+                        last_viz = Some(frame);
+                    }
                 }
                 ticks = ticks.wrapping_add(1);
-                if ticks % STATE_TICKS == 0 {
-                    let active = matches!(
-                        lock(&inner.state).status,
-                        PlaybackStatus::Playing | PlaybackStatus::Loading
-                    );
-                    if active {
-                        inner.emit_state();
-                    }
+                if ticks % STATE_TICKS == 0 && active {
+                    inner.emit_state();
                 }
             }
         });

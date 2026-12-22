@@ -17,12 +17,13 @@ use crate::equalizer::equalizer_ui;
 use crate::hotkeys::{self, HotkeyAction, IN_APP_HOTKEYS};
 use crate::icons::{Icon, IconButton, paint_icon};
 use crate::prefs::{Language, RecentWave, SelectedPlaylist, UiState};
+use crate::visualizer::{VizEngine, VisualizerRuntime};
 use crate::state::{
     Notice, Reply, SharedModel, SpawnedDaemon, UiCommand, Versions, lock_model,
 };
 use crate::theme::*;
 use crate::tray::WindowAction;
-use crate::app::widgets::{apply_visuals};
+use crate::app::widgets::{apply_visuals, clamp_tooltip_width};
 use crate::app::dialogs::{song_context_menu_ui};
 use crate::app::lyrics::{LyricsAnimation, ParsedLyrics};
 
@@ -61,6 +62,7 @@ const ROW_FONT_SIZE: f32 = 10.5;
 const CURRENT_ROW_FONT_SIZE: f32 = ROW_FONT_SIZE * CURRENT_ROW_SCALE;
 const SETTINGS_SIDEBAR_WIDTH: f32 = 136.0;
 const SETTINGS_LANGUAGE_MATCH: &str = "Language Interface interface language locale translation";
+const SETTINGS_VISUALIZER_MATCH: &str = "Visualizer Visualization Milkdrop Winamp Rump Butterchurn plasma vortex kaleido static psychedelic animation spectrum analyzer oscilloscope bars waveform peaks palette colors style animation falloff bandwidth random shuffle new track";
 const SETTINGS_YANDEX_MATCH: &str =
     "Yandex Music YM account connected connection logout log out sign in token";
 const SETTINGS_IN_APP_HEADER: &str = "In-app (window focused)";
@@ -79,16 +81,23 @@ enum Tab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     Interface,
+    Visualizer,
     Hotkeys,
     Yandex,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 3] = [Self::Interface, Self::Hotkeys, Self::Yandex];
+    const ALL: [Self; 4] = [
+        Self::Interface,
+        Self::Visualizer,
+        Self::Hotkeys,
+        Self::Yandex,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Interface => "Interface",
+            Self::Visualizer => "Visualizer",
             Self::Hotkeys => "Hotkeys",
             Self::Yandex => "Yandex",
         }
@@ -285,6 +294,7 @@ pub struct RumpApp {
     queue: QueueSnapshot,
     history: Vec<HistoryEntry>,
     viz: VizFrame,
+    viz_anim: VisualizerRuntime,
     connected: bool,
     connection_error: Option<String>,
     notices: VecDeque<Notice>,
@@ -387,6 +397,7 @@ impl RumpApp {
             queue: QueueSnapshot::default(),
             history: Vec::new(),
             viz: VizFrame::default(),
+            viz_anim: VisualizerRuntime::default(),
             connected: false,
             connection_error: None,
             notices: VecDeque::new(),
@@ -741,6 +752,7 @@ impl eframe::App for RumpApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.sync_model();
+        clamp_tooltip_width(&ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.selection.clear();
         }
@@ -787,7 +799,17 @@ impl eframe::App for RumpApp {
                 .add_to_playlist
                 .as_ref()
                 .is_some_and(|dialog| dialog.pending.is_some());
-        if active || busy {
+        let engine = self.viz_anim.resolved_engine(&self.ui_state.visualizer);
+        let winamp_animating = self.show_viz
+            && engine == VizEngine::Winamp
+            && (active || self.viz_anim.is_animating());
+        let milkdrop_animating = self.show_viz && engine == VizEngine::Milkdrop;
+        if winamp_animating {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if milkdrop_animating {
+            let millis = if active { 33 } else { 50 };
+            ctx.request_repaint_after(Duration::from_millis(millis));
+        } else if active || busy {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
     }

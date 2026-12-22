@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
@@ -35,6 +36,10 @@ struct Worker {
     equalizer: Equalizer,
     f32_buf: Vec<f32>,
     i16_buf: Vec<i16>,
+    /// Interleaved samples waiting for their queued-for-playback delay to elapse
+    /// before being handed to the visualizer analyzer.
+    viz_delay: VecDeque<f32>,
+    viz_buf: Vec<f32>,
 }
 
 pub fn run(
@@ -60,6 +65,8 @@ pub fn run(
         equalizer: Equalizer::default(),
         f32_buf: Vec::new(),
         i16_buf: Vec::new(),
+        viz_delay: VecDeque::new(),
+        viz_buf: Vec::new(),
     };
     worker.run_loop();
     worker.close_output();
@@ -153,6 +160,7 @@ impl Worker {
                 self.progress.reset();
                 self.analyzer.reset();
                 self.tap.reset();
+                self.viz_delay.clear();
                 self.equalizer.reset();
                 if let Some(output) = self.output.as_mut() {
                     if let Err(err) = output.flush() {
@@ -174,6 +182,7 @@ impl Worker {
         self.paused = false;
         self.analyzer.reset();
         self.tap.reset();
+        self.viz_delay.clear();
         self.progress.reset();
         self.equalizer.reset();
 
@@ -230,6 +239,7 @@ impl Worker {
                 }
                 self.progress.set_position(active.position_ms);
                 self.f32_buf.clear();
+                self.viz_delay.clear();
                 self.equalizer.reset();
                 if let Some(output) = self.output.as_mut() {
                     if let Err(err) = output.flush() {
@@ -305,8 +315,7 @@ impl Worker {
                 let frames = self.f32_buf.len() / channels;
                 self.equalizer
                     .process_interleaved(&mut self.f32_buf, channels, rate);
-                self.analyzer
-                    .push_interleaved(&self.f32_buf, channels, rate, &self.tap);
+                self.feed_analyzer(channels, rate);
                 let write_result = self.write_stereo(channels, rate);
                 if let Some(active) = self.active.as_mut() {
                     let delta_ms = frames as u64 * 1000 / rate as u64;
@@ -350,6 +359,49 @@ impl Worker {
         }
     }
 
+    /// Hand the analyzer the decoded samples that are becoming audible right now.
+    /// Decoded audio sits in the output device queue for a while, so analysis is
+    /// delayed by the number of frames still queued there.
+    fn feed_analyzer(&mut self, channels: usize, rate: u32) {
+        let channels = channels.max(1);
+        let queued = self
+            .output
+            .as_ref()
+            .map_or(0, |output| output.queued_frames());
+        let delay_len = queued.saturating_mul(channels);
+        match delay_len.cmp(&self.viz_delay.len()) {
+            std::cmp::Ordering::Less => {
+                let excess = self.viz_delay.len() - delay_len;
+                self.viz_delay.drain(..excess);
+            }
+            std::cmp::Ordering::Greater => {
+                let pad = delay_len - self.viz_delay.len();
+                self.viz_delay.reserve(pad);
+                for _ in 0..pad {
+                    self.viz_delay.push_front(0.0);
+                }
+            }
+            std::cmp::Ordering::Equal => {}
+        }
+        if self.viz_delay.is_empty() {
+            self.analyzer
+                .push_interleaved(&self.f32_buf, channels, rate, &self.tap);
+            return;
+        }
+        let mut viz_buf = std::mem::take(&mut self.viz_buf);
+        viz_buf.clear();
+        viz_buf.reserve(self.f32_buf.len());
+        for &sample in &self.f32_buf {
+            self.viz_delay.push_back(sample);
+            if let Some(delayed) = self.viz_delay.pop_front() {
+                viz_buf.push(delayed);
+            }
+        }
+        self.analyzer
+            .push_interleaved(&viz_buf, channels, rate, &self.tap);
+        self.viz_buf = viz_buf;
+    }
+
     fn write_stereo(&mut self, channels: usize, rate: u32) -> crate::error::Result<()> {
         let frames = self.f32_buf.len() / channels;
         let scale = 32767.0_f32 * self.volume;
@@ -375,5 +427,87 @@ impl Worker {
             output.write(&self.i16_buf)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::model::VIZ_WAVEFORM_POINTS;
+
+    struct QueuedOutput {
+        queued: Cell<usize>,
+    }
+
+    impl AudioOutput for QueuedOutput {
+        fn open(&mut self, _sample_rate: u32) -> crate::error::Result<()> {
+            Ok(())
+        }
+        fn write(&mut self, _samples: &[i16]) -> crate::error::Result<()> {
+            Ok(())
+        }
+        fn pause(&mut self, _paused: bool) -> crate::error::Result<()> {
+            Ok(())
+        }
+        fn resume(&mut self) -> crate::error::Result<()> {
+            Ok(())
+        }
+        fn flush(&mut self) -> crate::error::Result<()> {
+            Ok(())
+        }
+        fn drain(&mut self) -> crate::error::Result<()> {
+            Ok(())
+        }
+        fn close(&mut self) {}
+        fn queued_frames(&self) -> usize {
+            self.queued.get()
+        }
+    }
+
+    fn test_worker(tap: Arc<VizTap>, queued: usize) -> Worker {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (notices, _notices_rx) = tokio::sync::mpsc::unbounded_channel();
+        Worker {
+            rx,
+            notices,
+            progress: Arc::new(Progress::new()),
+            tap,
+            analyzer: Analyzer::new(),
+            config: AudioConfig::default(),
+            output: Some(Box::new(QueuedOutput {
+                queued: Cell::new(queued),
+            })),
+            output_rate: 48_000,
+            backend: "test".into(),
+            active: None,
+            paused: false,
+            volume: 1.0,
+            equalizer: Equalizer::default(),
+            f32_buf: Vec::new(),
+            i16_buf: Vec::new(),
+            viz_delay: VecDeque::new(),
+            viz_buf: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn analyzer_feed_matches_queued_output_delay() {
+        let tap = Arc::new(VizTap::new());
+        let mut worker = test_worker(Arc::clone(&tap), 512);
+
+        worker.f32_buf = vec![1.0; 1024];
+        worker.feed_analyzer(1, 48_000);
+        let frame = tap.snapshot();
+        let half = VIZ_WAVEFORM_POINTS / 2;
+        assert!(frame.waveform[..half].iter().all(|&v| v.abs() < 0.01));
+        assert!(frame.waveform[half..].iter().all(|&v| v > 0.99));
+
+        worker.f32_buf = vec![0.0; 1024];
+        worker.feed_analyzer(1, 48_000);
+        let frame = tap.snapshot();
+        assert!(frame.waveform[..half].iter().all(|&v| v > 0.99));
+        assert!(frame.waveform[half..].iter().all(|&v| v.abs() < 0.01));
     }
 }

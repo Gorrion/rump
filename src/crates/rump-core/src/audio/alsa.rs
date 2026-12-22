@@ -1,4 +1,4 @@
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::ptr;
 
 use libloading::Library;
@@ -15,6 +15,7 @@ type SndPcmOpen = unsafe extern "C" fn(*mut *mut c_void, *const c_char, c_int, c
 type SndPcmSetParams =
     unsafe extern "C" fn(*mut c_void, c_int, c_int, c_uint, c_uint, c_int, c_uint) -> c_int;
 type SndPcmWritei = unsafe extern "C" fn(*mut c_void, *const c_void, c_ulong) -> isize;
+type SndPcmDelay = unsafe extern "C" fn(*mut c_void, *mut c_long) -> c_int;
 type SndPcmRecover = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
 type SndPcmDrain = unsafe extern "C" fn(*mut c_void) -> c_int;
 type SndPcmDrop = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -28,6 +29,7 @@ struct AlsaLib {
     open: SndPcmOpen,
     set_params: SndPcmSetParams,
     writei: SndPcmWritei,
+    delay: SndPcmDelay,
     recover: SndPcmRecover,
     drain: SndPcmDrain,
     drop_: SndPcmDrop,
@@ -58,6 +60,7 @@ impl AlsaLib {
                 open: sym!("snd_pcm_open", SndPcmOpen),
                 set_params: sym!("snd_pcm_set_params", SndPcmSetParams),
                 writei: sym!("snd_pcm_writei", SndPcmWritei),
+                delay: sym!("snd_pcm_delay", SndPcmDelay),
                 recover: sym!("snd_pcm_recover", SndPcmRecover),
                 drain: sym!("snd_pcm_drain", SndPcmDrain),
                 drop_: sym!("snd_pcm_drop", SndPcmDrop),
@@ -155,6 +158,21 @@ impl AlsaOutput {
             written += n as usize;
         }
         Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn queued_frames(&self) -> usize {
+        if self.pcm.is_null() {
+            return 0;
+        }
+        let mut delay: c_long = 0;
+        // SAFETY: pcm is valid; delay is written by ALSA on success.
+        let rc = unsafe { (self.lib.delay)(self.pcm, &mut delay) };
+        if rc < 0 || delay <= 0 {
+            0
+        } else {
+            delay as usize
+        }
     }
 
     #[allow(unsafe_code)]

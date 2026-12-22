@@ -146,6 +146,16 @@ pub(super) fn paint_bevel(ui: &egui::Ui, rect: egui::Rect) {
     painter.line_segment([inner.right_top(), inner.right_bottom()], dark);
 }
 
+/// Keeps tooltips inside the window: egui wraps tooltip text at
+/// `spacing.tooltip_width` (500px by default), which is wider than the compact
+/// panel and gets clipped at the window edges.
+pub(super) fn clamp_tooltip_width(ctx: &egui::Context) {
+    let max_width = (ctx.content_rect().width() - 16.0).max(80.0);
+    if (ctx.global_style().spacing.tooltip_width - max_width).abs() > 0.5 {
+        ctx.all_styles_mut(|style| style.spacing.tooltip_width = max_width);
+    }
+}
+
 pub(super) fn apply_visuals(ctx: &egui::Context) {
     let widget = |fill: Color32, stroke: Color32, fg: Color32| egui::style::WidgetVisuals {
         bg_fill: fill,

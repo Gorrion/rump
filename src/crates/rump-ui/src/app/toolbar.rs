@@ -547,6 +547,42 @@ impl RumpApp {
     }
 
     pub(super) fn viz_ui(&mut self, ui: &mut egui::Ui) {
+        let track_id = self.snapshot.track.as_ref().map(|track| track.id.clone());
+        let settings = self
+            .viz_anim
+            .effective(&self.ui_state.visualizer, track_id.as_deref());
+        let (inner, painter) = match settings.engine {
+            VizEngine::Rump => self.viz_legacy_ui(ui),
+            VizEngine::Winamp => self.viz_winamp_ui(ui, &settings),
+            VizEngine::Milkdrop | VizEngine::Random => self.viz_milkdrop_ui(ui, &settings),
+        };
+        let show_lyrics =
+            self.show_lyrics
+                && self.snapshot.track.as_ref().is_some_and(|track| {
+                    self.lyrics_track_id.as_deref() == Some(track.id.as_str())
+                });
+        if show_lyrics {
+            let position_ms = self.effective_position_ms();
+            let parsed = with_estimated_timing(&self.lyrics_parsed, self.snapshot.duration_ms);
+            if let Some(panel) = paint_lyrics_overlay(
+                ui,
+                &painter,
+                inner,
+                &parsed,
+                position_ms,
+                &mut self.lyrics_anim,
+            ) && lyrics_full_button_ui(ui, panel)
+            {
+                self.show_lyrics_window = true;
+            }
+            if self.lyrics_anim.transition.is_some() {
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    /// Original Rump visualizer: spectrum bars with an overlaid waveform.
+    fn viz_legacy_ui(&mut self, ui: &mut egui::Ui) -> (egui::Rect, egui::Painter) {
         let height = self.viz_content_height();
         let size = egui::vec2(ui.available_width(), height);
         let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
@@ -614,28 +650,49 @@ impl RumpApp {
             egui::FontId::monospace(10.0),
             Color32::from_rgba_unmultiplied(200, 210, 230, 150),
         );
-        let show_lyrics =
-            self.show_lyrics
-                && self.snapshot.track.as_ref().is_some_and(|track| {
-                    self.lyrics_track_id.as_deref() == Some(track.id.as_str())
-                });
-        if show_lyrics {
-            let position_ms = self.effective_position_ms();
-            let parsed = with_estimated_timing(&self.lyrics_parsed, self.snapshot.duration_ms);
-            if let Some(panel) = paint_lyrics_overlay(
-                ui,
-                &painter,
-                inner,
-                &parsed,
-                position_ms,
-                &mut self.lyrics_anim,
-            ) && lyrics_full_button_ui(ui, panel)
-            {
-                self.show_lyrics_window = true;
-            }
-            if self.lyrics_anim.transition.is_some() {
-                ui.ctx().request_repaint();
-            }
-        }
+        (inner, painter)
+    }
+
+    /// Winamp-style LED visualizer.
+    fn viz_winamp_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &crate::visualizer::VisualizerSettings,
+    ) -> (egui::Rect, egui::Painter) {
+        let size = egui::vec2(ui.available_width(), self.viz_content_height());
+        let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
+        let now = Instant::now();
+        self.viz_anim.advance(&self.viz, settings, now);
+        let time = ui.input(|input| input.time);
+        crate::visualizer::paint_visualizer(
+            &painter,
+            response.rect,
+            &self.viz_anim,
+            settings,
+            time,
+        );
+        let inner = response.rect.shrink(4.0);
+        (inner, painter)
+    }
+
+    /// Milkdrop-style animation visualizer.
+    fn viz_milkdrop_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &crate::visualizer::VisualizerSettings,
+    ) -> (egui::Rect, egui::Painter) {
+        let size = egui::vec2(ui.available_width(), self.viz_content_height());
+        let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
+        let now = Instant::now();
+        crate::visualizer::paint_milkdrop(
+            &painter,
+            response.rect,
+            &mut self.viz_anim,
+            settings,
+            &self.viz,
+            now,
+        );
+        let inner = response.rect.shrink(4.0);
+        (inner, painter)
     }
 }

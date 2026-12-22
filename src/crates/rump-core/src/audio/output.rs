@@ -13,6 +13,10 @@ pub trait AudioOutput {
     fn flush(&mut self) -> Result<()>;
     fn drain(&mut self) -> Result<()>;
     fn close(&mut self);
+    /// Frames currently queued in the device that have not been played yet.
+    fn queued_frames(&self) -> usize {
+        0
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -47,6 +51,10 @@ impl AudioOutput for AlsaOutput {
 
     fn close(&mut self) {
         self.close_pcm();
+    }
+
+    fn queued_frames(&self) -> usize {
+        AlsaOutput::queued_frames(self)
     }
 }
 
