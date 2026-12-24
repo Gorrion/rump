@@ -8,6 +8,8 @@ use rump_core::{
     EqualizerSettings,
 };
 
+use crate::i18n::{tr, tr_fmt};
+use crate::prefs::Language;
 use crate::theme::*;
 
 const SLIDER_AREA_HEIGHT: f32 = 92.0;
@@ -153,7 +155,11 @@ fn normalize(settings: &mut EqualizerSettings) {
 }
 
 /// Draw the equalizer panel contents and edit `settings` in place.
-pub fn equalizer_ui(ui: &mut Ui, settings: &mut EqualizerSettings) -> EqUiResult {
+pub fn equalizer_ui(
+    ui: &mut Ui,
+    settings: &mut EqualizerSettings,
+    language: Language,
+) -> EqUiResult {
     normalize(settings);
     let mut changed = false;
 
@@ -161,7 +167,11 @@ pub fn equalizer_ui(ui: &mut Ui, settings: &mut EqualizerSettings) -> EqUiResult
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
         ui.spacing_mut().button_padding = egui::vec2(5.0, 2.0);
         let on = settings.enabled;
-        let label = if on { "EQ ON" } else { "EQ OFF" };
+        let label = if on {
+            tr(language, "EQ ON")
+        } else {
+            tr(language, "EQ OFF")
+        };
         let color = if on { ROW_SELECTED_TEXT } else { MUTED_COLOR };
         let button = egui::Button::new(
             egui::RichText::new(label)
@@ -174,7 +184,7 @@ pub fn equalizer_ui(ui: &mut Ui, settings: &mut EqualizerSettings) -> EqUiResult
         .small();
         if ui
             .add(button)
-            .on_hover_text("Enable or bypass the equalizer")
+            .on_hover_text(tr(language, "Enable or bypass the equalizer"))
             .clicked()
         {
             settings.enabled = !settings.enabled;
@@ -182,7 +192,9 @@ pub fn equalizer_ui(ui: &mut Ui, settings: &mut EqualizerSettings) -> EqUiResult
         }
 
         let selected_preset = current_preset(settings);
-        let selected_text = selected_preset.map(EqPreset::label).unwrap_or("Custom");
+        let selected_text = selected_preset
+            .map(|preset| tr(language, preset.label()))
+            .unwrap_or_else(|| tr(language, "Custom"));
         egui::ComboBox::from_id_salt("eq_preset")
             .width(88.0)
             .selected_text(egui::RichText::new(selected_text).monospace().size(10.0))
@@ -193,7 +205,9 @@ pub fn equalizer_ui(ui: &mut Ui, settings: &mut EqualizerSettings) -> EqUiResult
                     if ui
                         .selectable_label(
                             selected,
-                            egui::RichText::new(preset.label()).monospace().size(10.0),
+                            egui::RichText::new(tr(language, preset.label()))
+                                .monospace()
+                                .size(10.0),
                         )
                         .clicked()
                     {
@@ -205,8 +219,15 @@ pub fn equalizer_ui(ui: &mut Ui, settings: &mut EqualizerSettings) -> EqUiResult
             });
 
         if ui
-            .add(egui::Button::new(egui::RichText::new("RESET").monospace().size(9.5)).small())
-            .on_hover_text("Reset preamp and all bands to flat")
+            .add(
+                egui::Button::new(
+                    egui::RichText::new(tr(language, "RESET"))
+                        .monospace()
+                        .size(9.5),
+                )
+                .small(),
+            )
+            .on_hover_text(tr(language, "Reset preamp and all bands to flat"))
             .clicked()
         {
             apply_preset(settings, EqPreset::Flat);
@@ -242,7 +263,7 @@ pub fn equalizer_ui(ui: &mut Ui, settings: &mut EqualizerSettings) -> EqUiResult
         let center_x = slot_left + slot_width * 0.5;
         let is_preamp = index == 0;
         let label = if is_preamp {
-            "PRE".to_string()
+            tr(language, "PRE").to_string()
         } else {
             short_freq_label(EQUALIZER_BAND_FREQS[index - 1])
         };
@@ -388,12 +409,15 @@ pub fn equalizer_ui(ui: &mut Ui, settings: &mut EqualizerSettings) -> EqUiResult
         );
 
         let tip = if is_preamp {
-            format!("Preamp: {} dB", format_db(value))
+            tr_fmt(language, "Preamp: {} dB", &[&format_db(value)])
         } else {
-            format!(
+            tr_fmt(
+                language,
                 "{} Hz: {} dB",
-                short_freq_label(EQUALIZER_BAND_FREQS[index - 1]),
-                format_db(value)
+                &[
+                    &short_freq_label(EQUALIZER_BAND_FREQS[index - 1]),
+                    &format_db(value),
+                ],
             )
         };
         let _ = response.on_hover_text(tip);

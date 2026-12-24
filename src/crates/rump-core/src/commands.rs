@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
+use crate::charts::ChartEntry;
 use crate::engine::Engine;
 use crate::error::{Result, RumpError};
 use crate::model::{
@@ -182,6 +183,28 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<D
             engine.set_remember_last_played(enabled)?;
             Ok(Reply::State(engine.snapshot()))
         }
+        "mcp" | "mcp_enabled" | "mcp_status" | "set_mcp_enabled" => {
+            let enabled = match params.get("enabled").or_else(|| params.get("value")) {
+                Some(Value::Bool(enabled)) => Some(*enabled),
+                Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "yes" => Some(true),
+                    "off" | "false" | "0" | "no" => Some(false),
+                    _ => {
+                        return Err(RumpError::Invalid(format!("unknown MCP state '{text}'")));
+                    }
+                },
+                Some(_) => {
+                    return Err(RumpError::Invalid(
+                        "MCP 'enabled' value must be a boolean".into(),
+                    ));
+                }
+                None => None,
+            };
+            if let Some(enabled) = enabled {
+                engine.set_mcp_enabled(enabled)?;
+            }
+            Ok(Reply::Value(json!({ "enabled": engine.mcp_enabled() })))
+        }
         "equalizer" | "eq" => {
             let mut next = engine.equalizer();
             let mut changed = false;
@@ -227,11 +250,18 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<D
                 .unwrap_or_default();
             let start = params.u64("start").map(|v| v as usize);
             let source = params.str("source").map(String::from);
+            let title = params
+                .str("title")
+                .or_else(|| params.str("name"))
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_string);
             apply_play_tracks(
                 engine,
                 tracks,
                 start,
                 source,
+                title,
                 params.bool("replace_queue", true),
             )
             .await
@@ -273,6 +303,26 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<D
             let response: SearchResponse = engine.search(query, limit).await?;
             Ok(Reply::Search(response))
         }
+        "play_query" | "play_search_query" => {
+            let query = params
+                .str("query")
+                .or_else(|| params.str("q"))
+                .or_else(|| params.str("text"))
+                .map(str::trim)
+                .filter(|query| !query.is_empty())
+                .ok_or_else(|| RumpError::Invalid("missing parameter 'query'".into()))?;
+            let limit = params
+                .u64("limit")
+                .map(|value| value as usize)
+                .unwrap_or(10);
+            let tracks = engine.play_query(query, limit).await?;
+            Ok(Reply::Value(json!({
+                "query": query,
+                "tracks": tracks,
+                "state": engine.snapshot(),
+                "queue": engine.queue_snapshot(),
+            })))
+        }
         "liked" | "myloved" | "my_loved" => {
             if params.bool("autoplay", true) {
                 engine.liked().await?;
@@ -309,6 +359,16 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<D
             }
             Ok(Reply::State(engine.snapshot()))
         }
+        "wave_seeds" | "wave_by_seeds" | "preset_wave" => {
+            let seeds = params.seeds()?;
+            if params.bool("autoplay", true) {
+                engine.wave_by_seeds(&seeds).await?;
+            } else {
+                engine.load_wave_by_seeds(&seeds).await?;
+            }
+            Ok(Reply::State(engine.snapshot()))
+        }
+        "waves" | "wheel_waves" | "yandex_waves" => to_json(&engine.wheel_waves().await?),
         "radio" | "setRotor" | "station" => {
             let station_id = params
                 .id_str("id")
@@ -387,6 +447,67 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<D
             }
             Ok(Reply::State(engine.snapshot()))
         }
+        "chart_sources" | "list_chart_sources" => to_json(&crate::charts::sources()),
+        "chart_fetch" | "get_chart" => {
+            let source = params
+                .str("source")
+                .map(str::trim)
+                .filter(|source| !source.is_empty())
+                .ok_or_else(|| RumpError::Invalid("missing parameter 'source'".into()))?;
+            let region = params.str("region").or_else(|| params.str("country"));
+            let limit = params.u64("limit").map(|value| value as usize);
+            let chart = engine.fetch_chart(source, region, limit).await?;
+            to_json(&chart)
+        }
+        "chart_import" | "import_chart" => {
+            let source = params
+                .str("source")
+                .map(str::trim)
+                .filter(|source| !source.is_empty())
+                .ok_or_else(|| RumpError::Invalid("missing parameter 'source'".into()))?;
+            let region = params.str("region").or_else(|| params.str("country"));
+            let limit = params.u64("limit").map(|value| value as usize);
+            let mode = params.str("mode").unwrap_or("append");
+            let chart = engine.fetch_chart(source, region, limit).await?;
+            let outcome = engine
+                .import_song_list(
+                    &chart.entries,
+                    mode,
+                    Some("chart".into()),
+                    Some(chart.name.clone()),
+                )
+                .await?;
+            Ok(Reply::Value(json!({
+                "source": chart.source,
+                "region": chart.region,
+                "name": chart.name,
+                "matched": outcome.matched,
+                "unresolved": outcome.unresolved,
+                "added": outcome.added,
+                "state": engine.snapshot(),
+                "queue": engine.queue_snapshot(),
+            })))
+        }
+        "queue_song_list" | "queue_songs" | "import_song_list" => {
+            let entries = parse_song_entries(&params)?;
+            let title = params
+                .str("name")
+                .or_else(|| params.str("title"))
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_string);
+            let mode = params.str("mode").unwrap_or("append");
+            let outcome = engine
+                .import_song_list(&entries, mode, Some("song-list".into()), title)
+                .await?;
+            Ok(Reply::Value(json!({
+                "matched": outcome.matched,
+                "unresolved": outcome.unresolved,
+                "added": outcome.added,
+                "state": engine.snapshot(),
+                "queue": engine.queue_snapshot(),
+            })))
+        }
         "playlist_add_track" | "add_to_playlist" => {
             let uid = params
                 .id_str("uid")
@@ -408,6 +529,16 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<D
             let playlist = engine.create_playlist_with_tracks(title, &tracks).await?;
             to_json(&playlist)
         }
+        "playlist_delete" | "delete_playlist" | "playlist_remove" => {
+            let uid = params
+                .id_str("uid")
+                .ok_or_else(|| RumpError::Invalid("missing parameter 'uid'".into()))?;
+            let kind = params
+                .id_str("kind")
+                .ok_or_else(|| RumpError::Invalid("missing parameter 'kind'".into()))?;
+            engine.delete_playlist(&uid, &kind).await?;
+            Ok(Reply::Value(json!({ "deleted": true })))
+        }
         "artists" | "user_artists" => to_json(&engine.user_artists().await?),
         "albums" | "user_albums" => to_json(&engine.user_albums().await?),
         "stations" => to_json(&engine.stations().await?),
@@ -418,6 +549,22 @@ pub async fn dispatch(engine: &Engine, action: &str, params: &Value) -> Result<D
         }
         "dislike" | "setDislike" => {
             engine.dislike_current().await?;
+            Ok(Reply::State(engine.snapshot()))
+        }
+        "like_artist" | "artist_like" | "setArtistLike" => {
+            let artist_id = params
+                .id_str("id")
+                .or_else(|| params.id_str("artist_id"))
+                .ok_or_else(|| RumpError::Invalid("missing parameter 'id'".into()))?;
+            engine.like_artist(&artist_id).await?;
+            Ok(Reply::State(engine.snapshot()))
+        }
+        "dislike_artist" | "artist_dislike" | "setArtistDislike" => {
+            let artist_id = params
+                .id_str("id")
+                .or_else(|| params.id_str("artist_id"))
+                .ok_or_else(|| RumpError::Invalid("missing parameter 'id'".into()))?;
+            engine.dislike_artist(&artist_id).await?;
             Ok(Reply::State(engine.snapshot()))
         }
         "undislike" | "dislike_remove" | "remove_disliked" => {
@@ -472,10 +619,13 @@ async fn apply_play_tracks(
     tracks: Vec<Track>,
     start: Option<usize>,
     source: Option<String>,
+    title: Option<String>,
     replace_queue: bool,
 ) -> Result<DispatchReply> {
     if replace_queue {
-        engine.play_tracks(tracks, start, source).await?;
+        engine
+            .play_tracks_with_title(tracks, start, source, title)
+            .await?;
     } else {
         engine.play_tracks_transient(tracks, start, source).await?;
     }
@@ -494,6 +644,73 @@ async fn apply_queue_append(engine: &Engine, tracks: Vec<Track>) -> Result<Dispa
     })
 }
 
+fn parse_song_entries(params: &Params) -> Result<Vec<ChartEntry>> {
+    let value = params
+        .get("songs")
+        .or_else(|| params.get("entries"))
+        .or_else(|| params.get("tracks"))
+        .ok_or_else(|| RumpError::Invalid("missing parameter 'songs'".into()))?;
+    let items = value
+        .as_array()
+        .ok_or_else(|| RumpError::Invalid("parameter 'songs' must be an array".into()))?;
+    let mut entries = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let entry = match item {
+            Value::Object(map) => {
+                let title = map
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                    .ok_or_else(|| {
+                        RumpError::Invalid(format!("song #{} is missing 'title'", index + 1))
+                    })?;
+                let artist = map
+                    .get("artist")
+                    .or_else(|| map.get("artistName"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                ChartEntry {
+                    rank: index + 1,
+                    title: title.to_string(),
+                    artist: artist.to_string(),
+                }
+            }
+            Value::String(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Err(RumpError::Invalid(format!("song #{} is empty", index + 1)));
+                }
+                let (artist, title) = match trimmed.split_once(" - ") {
+                    Some((artist, title))
+                        if !artist.trim().is_empty() && !title.trim().is_empty() =>
+                    {
+                        (artist.trim(), title.trim())
+                    }
+                    _ => ("", trimmed),
+                };
+                ChartEntry {
+                    rank: index + 1,
+                    title: title.to_string(),
+                    artist: artist.to_string(),
+                }
+            }
+            _ => {
+                return Err(RumpError::Invalid(format!(
+                    "song #{} must be an object with title/artist or a string",
+                    index + 1
+                )));
+            }
+        };
+        entries.push(entry);
+    }
+    if entries.is_empty() {
+        return Err(RumpError::Invalid("parameter 'songs' is empty".into()));
+    }
+    Ok(entries)
+}
+
 /// IPC entry point that parses large track arrays directly from the raw request JSON,
 /// avoiding the heavy intermediate `serde_json::Value` tree.
 pub async fn dispatch_raw(
@@ -509,6 +726,9 @@ pub async fn dispatch_raw(
                 raw.tracks,
                 raw.start.as_ref().and_then(NumOrStr::as_usize),
                 raw.source,
+                raw.title
+                    .map(|title| title.trim().to_string())
+                    .filter(|title| !title.is_empty()),
                 raw.replace_queue.unwrap_or(true),
             )
             .await
@@ -557,6 +777,8 @@ struct PlayTracksParams {
     start: Option<NumOrStr>,
     #[serde(default)]
     source: Option<String>,
+    #[serde(default, alias = "name")]
+    title: Option<String>,
     #[serde(default)]
     replace_queue: Option<bool>,
 }
@@ -606,6 +828,7 @@ pub fn snapshot_json(snapshot: &PlayerSnapshot) -> Value {
         "yandexConfigured": snapshot.yandex_configured,
         "yandexLoginPending": snapshot.yandex_login_pending,
         "httpPort": snapshot.http_port,
+        "mcpEnabled": snapshot.mcp_enabled,
         "equalizer": snapshot.equalizer,
     })
 }
@@ -719,6 +942,28 @@ impl<'a> Params<'a> {
             .ok_or_else(|| RumpError::Invalid(format!("missing numeric parameter '{key}'")))
     }
 
+    fn seeds(&self) -> Result<Vec<String>> {
+        let value = self
+            .get("seeds")
+            .ok_or_else(|| RumpError::Invalid("missing parameter 'seeds'".into()))?;
+        let items = value
+            .as_array()
+            .ok_or_else(|| RumpError::Invalid("seeds must be an array".into()))?;
+        let seeds: Vec<String> = items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|seed| !seed.is_empty())
+            .map(String::from)
+            .collect();
+        if seeds.is_empty() {
+            return Err(RumpError::Invalid(
+                "parameter 'seeds' must contain at least one seed".into(),
+            ));
+        }
+        Ok(seeds)
+    }
+
     fn optional_paths(&self) -> Result<Option<Vec<PathBuf>>> {
         match self.get("paths") {
             Some(value) => self.paths_value(value).map(Some),
@@ -786,5 +1031,21 @@ mod tests {
         assert!(Params::new(&empty).bool("autoplay", true));
         let disabled = json!({"autoplay": false});
         assert!(!Params::new(&disabled).bool("autoplay", true));
+    }
+
+    #[test]
+    fn seeds_param_trims_and_rejects_empty_values() {
+        let params = json!({"seeds": [" diversity:discover ", "", "activity:road-trip"]});
+        assert_eq!(
+            Params::new(&params).seeds().expect("seeds"),
+            vec!["diversity:discover", "activity:road-trip"]
+        );
+        assert!(Params::new(&json!({"seeds": ["  "]})).seeds().is_err());
+        assert!(Params::new(&json!({})).seeds().is_err());
+        assert!(
+            Params::new(&json!({"seeds": "diversity:discover"}))
+                .seeds()
+                .is_err()
+        );
     }
 }

@@ -12,7 +12,7 @@ impl Inner {
         let lyrics = match &track.source {
             TrackSource::Local { .. } => self.local.lyrics(&track).await?,
             TrackSource::Yandex { .. } => self.yandex.lyrics(&track).await?,
-            TrackSource::Url { .. } => None,
+            TrackSource::Url { .. } | TrackSource::Unavailable => None,
         };
         let mut cache = lock(&self.lyrics_cache);
         if cache.len() >= LYRICS_CACHE_LIMIT {

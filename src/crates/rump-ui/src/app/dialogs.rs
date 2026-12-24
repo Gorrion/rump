@@ -1,4 +1,4 @@
-use super::text::{playlist_matches, track_display, track_yandex_id, truncate};
+use super::text::{playlist_matches, track_display, track_yandex_id, truncate, truncate_to_width};
 use super::*;
 
 impl RumpApp {
@@ -23,7 +23,11 @@ impl RumpApp {
             .and_then(|(_, rx)| match rx.try_recv() {
                 Ok(reply) => Some(Ok(reply)),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err("playlist worker stopped".to_string())),
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err(
+                        tr(self.language(), "playlist worker stopped").to_string()
+                    ))
+                }
             });
         let Some(polled) = polled else {
             return;
@@ -44,13 +48,17 @@ impl RumpApp {
                 };
                 Ok(created)
             }
-            Ok(Err(err)) => Err(format!(
-                "{}: {err}",
-                match &pending {
-                    AddToPlaylistPending::Add { .. } => "Failed to add to playlist",
-                    AddToPlaylistPending::Create => "Failed to create playlist",
-                }
-            )),
+            Ok(Err(err)) => {
+                let action = match &pending {
+                    AddToPlaylistPending::Add { .. } => {
+                        tr(self.language(), "Failed to add to playlist")
+                    }
+                    AddToPlaylistPending::Create => {
+                        tr(self.language(), "Failed to create playlist")
+                    }
+                };
+                Err(format!("{action}: {err}"))
+            }
             Err(err) => Err(err),
         };
         match outcome {
@@ -85,13 +93,14 @@ impl RumpApp {
         let Some(mut dialog) = self.add_to_playlist.take() else {
             return;
         };
+        let language = self.language();
         let playlists = self.playlists.clone();
         let loading = self.playlists_rx.is_some();
         let tx = self.command_tx.clone();
         let mut open = true;
         let mut cancel_clicked = false;
         let mut requested: Option<PlaylistDialogAction> = None;
-        egui::Window::new("Add to playlist")
+        egui::Window::new(tr(language, "Add to playlist"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -102,18 +111,22 @@ impl RumpApp {
                 ui.set_min_width(260.0);
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                 let heading = if dialog.tracks.len() == 1 {
-                    truncate(&track_display(&dialog.tracks[0]), 48)
+                    truncate(&track_display(&dialog.tracks[0], language), 48)
                 } else {
-                    format!("{} songs", dialog.tracks.len())
+                    tr_fmt(language, "{} songs", &[&dialog.tracks.len().to_string()])
                 };
                 ui.label(egui::RichText::new(heading).size(11.0).strong());
-                ui.label(egui::RichText::new("Choose a playlist:").weak().size(10.0));
+                ui.label(
+                    egui::RichText::new(tr(language, "Choose a playlist:"))
+                        .weak()
+                        .size(10.0),
+                );
                 let busy = dialog.pending.is_some();
                 if !playlists.is_empty() {
                     ui.add_enabled(
                         !busy,
                         egui::TextEdit::singleline(&mut dialog.filter)
-                            .hint_text("Filter playlists")
+                            .hint_text(tr(language, "Filter playlists"))
                             .desired_width(f32::INFINITY)
                             .font(egui::TextStyle::Small),
                     );
@@ -133,34 +146,42 @@ impl RumpApp {
                             ui.horizontal(|ui| {
                                 ui.add(egui::Spinner::new().size(10.0));
                                 ui.label(
-                                    egui::RichText::new("Loading playlists...")
+                                    egui::RichText::new(tr(language, "Loading playlists..."))
                                         .weak()
                                         .size(10.0),
                                 );
                             });
                         } else if playlists.is_empty() {
                             ui.label(
-                                egui::RichText::new("No user playlists yet.")
+                                egui::RichText::new(tr(language, "No user playlists yet."))
                                     .weak()
                                     .size(10.0),
                             );
                         } else if matching.is_empty() {
                             ui.label(
-                                egui::RichText::new("No matching playlists.")
+                                egui::RichText::new(tr(language, "No matching playlists."))
                                     .weak()
                                     .size(10.0),
                             );
                         } else {
+                            let label_font = egui::FontId::proportional(10.5);
                             for playlist in matching {
-                                let label =
-                                    egui::RichText::new(truncate(&playlist.title, 40)).size(10.5);
+                                let label = truncate_to_width(
+                                    ui,
+                                    &playlist.title,
+                                    &label_font,
+                                    (row_width - 12.0).max(40.0),
+                                );
+                                let label = egui::RichText::new(label).size(10.5);
                                 if ui
                                     .add_enabled(
                                         !busy,
                                         egui::Button::new(label)
                                             .min_size(egui::vec2(row_width, 19.0))
-                                            .small(),
+                                            .small()
+                                            .truncate(),
                                     )
+                                    .on_hover_text(&playlist.title)
                                     .clicked()
                                 {
                                     requested = Some(PlaylistDialogAction::Add(playlist.clone()));
@@ -169,11 +190,15 @@ impl RumpApp {
                         }
                     });
                 ui.separator();
-                ui.label(egui::RichText::new("Create new playlist").weak().size(10.0));
+                ui.label(
+                    egui::RichText::new(tr(language, "Create new playlist"))
+                        .weak()
+                        .size(10.0),
+                );
                 let edit = ui.add_enabled(
                     !busy,
                     egui::TextEdit::singleline(&mut dialog.new_title)
-                        .hint_text("Playlist name")
+                        .hint_text(tr(language, "Playlist name"))
                         .desired_width(f32::INFINITY)
                         .font(egui::TextStyle::Small),
                 );
@@ -182,7 +207,10 @@ impl RumpApp {
                 let create_clicked = ui
                     .add_enabled(
                         can_create,
-                        egui::Button::new(egui::RichText::new("Create and add").size(10.5)).small(),
+                        egui::Button::new(
+                            egui::RichText::new(tr(language, "Create and add")).size(10.5),
+                        )
+                        .small(),
                     )
                     .clicked();
                 if (create_clicked || entered) && can_create {
@@ -194,8 +222,10 @@ impl RumpApp {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(10.0));
                         let text = match dialog.pending.as_ref().map(|(kind, _)| kind) {
-                            Some(AddToPlaylistPending::Create) => "Creating playlist...",
-                            _ => "Adding to playlist...",
+                            Some(AddToPlaylistPending::Create) => {
+                                tr(language, "Creating playlist...")
+                            }
+                            _ => tr(language, "Adding to playlist..."),
                         };
                         ui.label(egui::RichText::new(text).weak().size(10.0));
                     });
@@ -210,7 +240,8 @@ impl RumpApp {
                 if ui
                     .add_enabled(
                         !busy,
-                        egui::Button::new(egui::RichText::new("Cancel").size(10.5)).small(),
+                        egui::Button::new(egui::RichText::new(tr(language, "Cancel")).size(10.5))
+                            .small(),
                     )
                     .clicked()
                 {
@@ -327,53 +358,34 @@ pub(super) fn song_context_menu_blocks_pointer(ctx: &egui::Context) -> bool {
     })
 }
 
-pub(super) fn song_row_clicked(ctx: &egui::Context, response: &egui::Response) -> bool {
-    response.clicked() && !song_context_menu_blocks_pointer(ctx)
+pub(super) fn artist_context_menu_blocks_pointer(ctx: &egui::Context) -> bool {
+    ctx.data(|data| {
+        data.get_temp::<ArtistContextMenuState>(artist_context_menu_id())
+            .is_some()
+    })
 }
 
-/// Draws the app-owned song context menu. It is intentionally non-interactable
-/// so its items can be hit-tested manually while row clicks are suppressed
-/// until the dismissing click completes.
-pub(super) fn song_context_menu_ui(
-    ctx: &egui::Context,
-    disliked_track_ids: &[String],
-) -> Option<(SongContextMenuAction, Vec<Track>)> {
-    let mut state =
-        ctx.data(|data| data.get_temp::<SongContextMenuState>(song_context_menu_id()))?;
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        ctx.data_mut(|data| data.remove::<SongContextMenuState>(song_context_menu_id()));
-        return None;
-    }
+pub(super) fn context_menu_blocks_pointer(ctx: &egui::Context) -> bool {
+    song_context_menu_blocks_pointer(ctx) || artist_context_menu_blocks_pointer(ctx)
+}
 
-    let all_yandex = !state.tracks.is_empty()
-        && state
-            .tracks
-            .iter()
-            .all(|track| track_yandex_id(track).is_some());
-    let any_disliked = state.tracks.iter().any(|track| {
-        track_yandex_id(track)
-            .is_some_and(|id| disliked_track_ids.iter().any(|disliked| disliked == id))
-    });
-    let single = state.tracks.len() == 1;
-    let mut items = vec![
-        ("Add to the playlist", SongContextMenuAction::AddToPlaylist),
-        ("Wave by the song", SongContextMenuAction::Wave),
-        ("Go to Artist", SongContextMenuAction::GoToArtist),
-        ("Go to Album", SongContextMenuAction::GoToAlbum),
-    ];
-    if any_disliked {
-        items.push((
-            "Remove from dislike playlist",
-            SongContextMenuAction::RemoveFromDisliked,
-        ));
-    }
-    let item_enabled = |action: SongContextMenuAction| match action {
-        SongContextMenuAction::AddToPlaylist => all_yandex,
-        SongContextMenuAction::Wave => all_yandex && single,
-        SongContextMenuAction::GoToArtist => single && state.tracks[0].artist_id.is_some(),
-        SongContextMenuAction::GoToAlbum => single && state.tracks[0].album_id.is_some(),
-        SongContextMenuAction::RemoveFromDisliked => any_disliked,
-    };
+pub(super) fn song_row_clicked(ctx: &egui::Context, response: &egui::Response) -> bool {
+    response.clicked() && !context_menu_blocks_pointer(ctx)
+}
+
+struct ContextMenuRender {
+    item_rects: Vec<egui::Rect>,
+    clicked_item: Option<usize>,
+    close: bool,
+}
+
+fn context_menu_render_ui(
+    ctx: &egui::Context,
+    area_id: egui::Id,
+    pos: egui::Pos2,
+    items: &[(&str, bool)],
+    had_item_rects: bool,
+) -> ContextMenuRender {
     let font = egui::FontId::proportional(10.5);
     let item_height = 20.0_f32;
     let item_pad_x = 8.0_f32;
@@ -399,7 +411,7 @@ pub(super) fn song_context_menu_ui(
     );
 
     let screen = ctx.content_rect();
-    let mut pos = state.pos;
+    let mut pos = pos;
     pos.x = pos
         .x
         .min(screen.right() - panel_size.x - 2.0)
@@ -416,11 +428,12 @@ pub(super) fn song_context_menu_ui(
     let secondary_clicked = ctx.input(|i| i.pointer.secondary_clicked());
 
     let mut item_rects = Vec::with_capacity(items.len());
-    let mut clicked_action: Option<SongContextMenuAction> = None;
-    egui::Area::new(egui::Id::unique("rump_song_context_menu_area"))
+    let mut clicked_item: Option<usize> = None;
+    egui::Area::new(area_id)
         .order(egui::Order::Tooltip)
         .fixed_pos(pos)
-        .interactable(false)
+        .interactable(true)
+        .sense(egui::Sense::hover())
         .show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(panel_size, egui::Sense::hover());
             let painter = ui.painter();
@@ -431,8 +444,7 @@ pub(super) fn song_context_menu_ui(
                 egui::Stroke::new(1.0, BEVEL_DARK),
                 egui::StrokeKind::Inside,
             );
-            for (index, (label, action)) in items.iter().enumerate() {
-                let enabled = item_enabled(*action);
+            for (index, (label, enabled)) in items.iter().enumerate() {
                 let item_rect = egui::Rect::from_min_size(
                     egui::pos2(
                         rect.left() + panel_pad.x,
@@ -441,11 +453,11 @@ pub(super) fn song_context_menu_ui(
                     egui::vec2(item_width, item_height),
                 );
                 item_rects.push(item_rect);
-                let hovered = enabled && hover_pos.is_some_and(|p| item_rect.contains(p));
+                let hovered = *enabled && hover_pos.is_some_and(|p| item_rect.contains(p));
                 if hovered {
                     painter.rect_filled(item_rect, 2.0, BUTTON_HOVER);
                 }
-                let color = if !enabled {
+                let color = if !*enabled {
                     DISABLED_COLOR
                 } else if hovered {
                     ROW_SELECTED_TEXT
@@ -459,24 +471,176 @@ pub(super) fn song_context_menu_ui(
                     font.clone(),
                     color,
                 );
-                if enabled && primary_clicked && pointer.is_some_and(|p| item_rect.contains(p)) {
-                    clicked_action = Some(*action);
+                if *enabled && primary_clicked && pointer.is_some_and(|p| item_rect.contains(p)) {
+                    clicked_item = Some(index);
                 }
             }
         });
 
     let over_item = pointer.is_some_and(|p| item_rects.iter().any(|rect| rect.contains(p)));
-    if let Some(action) = clicked_action {
-        ctx.data_mut(|data| data.remove::<SongContextMenuState>(song_context_menu_id()));
-        return Some((action, state.tracks.clone()));
+    let close = !over_item && (primary_released || (secondary_clicked && had_item_rects));
+    ContextMenuRender {
+        item_rects,
+        clicked_item,
+        close,
     }
-    let close =
-        !over_item && (primary_released || (secondary_clicked && !state.item_rects.is_empty()));
-    if close {
+}
+
+/// Draws the app-owned song context menu. Its items are hit-tested manually,
+/// while the interactable area keeps hover and clicks from passing through to
+/// widgets underneath.
+pub(super) fn song_context_menu_ui(
+    ctx: &egui::Context,
+    disliked_track_ids: &[String],
+    language: Language,
+) -> Option<(SongContextMenuAction, Vec<Track>)> {
+    let mut state =
+        ctx.data(|data| data.get_temp::<SongContextMenuState>(song_context_menu_id()))?;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         ctx.data_mut(|data| data.remove::<SongContextMenuState>(song_context_menu_id()));
         return None;
     }
-    state.item_rects = item_rects;
+
+    let all_yandex = !state.tracks.is_empty()
+        && state
+            .tracks
+            .iter()
+            .all(|track| track_yandex_id(track).is_some());
+    let any_disliked = state.tracks.iter().any(|track| {
+        track_yandex_id(track)
+            .is_some_and(|id| disliked_track_ids.iter().any(|disliked| disliked == id))
+    });
+    let single = state.tracks.len() == 1;
+    let mut items = vec![
+        (
+            tr(language, "Add to the playlist"),
+            SongContextMenuAction::AddToPlaylist,
+        ),
+        (
+            tr(language, "Wave by the song"),
+            SongContextMenuAction::Wave,
+        ),
+        (
+            tr(language, "Go to Artist"),
+            SongContextMenuAction::GoToArtist,
+        ),
+        (
+            tr(language, "Go to Album"),
+            SongContextMenuAction::GoToAlbum,
+        ),
+    ];
+    if any_disliked {
+        items.push((
+            tr(language, "Remove from dislike playlist"),
+            SongContextMenuAction::RemoveFromDisliked,
+        ));
+    }
+    let item_enabled = |action: SongContextMenuAction| match action {
+        SongContextMenuAction::AddToPlaylist => all_yandex,
+        SongContextMenuAction::Wave => all_yandex && single,
+        SongContextMenuAction::GoToArtist => single && state.tracks[0].artist_id.is_some(),
+        SongContextMenuAction::GoToAlbum => single && state.tracks[0].album_id.is_some(),
+        SongContextMenuAction::RemoveFromDisliked => any_disliked,
+    };
+    let render_items: Vec<(&str, bool)> = items
+        .iter()
+        .map(|(label, action)| (*label, item_enabled(*action)))
+        .collect();
+    let render = context_menu_render_ui(
+        ctx,
+        egui::Id::unique("rump_song_context_menu_area"),
+        state.pos,
+        &render_items,
+        !state.item_rects.is_empty(),
+    );
+    if let Some(index) = render.clicked_item {
+        ctx.data_mut(|data| data.remove::<SongContextMenuState>(song_context_menu_id()));
+        return Some((items[index].1, state.tracks.clone()));
+    }
+    if render.close {
+        ctx.data_mut(|data| data.remove::<SongContextMenuState>(song_context_menu_id()));
+        return None;
+    }
+    state.item_rects = render.item_rects;
     ctx.data_mut(|data| data.insert_temp(song_context_menu_id(), state));
+    None
+}
+
+pub(super) fn artist_context_menu_id() -> egui::Id {
+    egui::Id::unique("rump_artist_context_menu_state")
+}
+
+pub(super) fn request_artist_context_menu(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    artist_id: &str,
+    artist_name: &str,
+) {
+    if !response.secondary_clicked() || artist_id.trim().is_empty() {
+        return;
+    }
+    let pos = response
+        .interact_pointer_pos()
+        .or_else(|| ui.input(|i| i.pointer.hover_pos()))
+        .unwrap_or_else(|| response.rect.left_bottom());
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            artist_context_menu_id(),
+            ArtistContextMenuState {
+                artist_id: artist_id.to_string(),
+                artist_name: artist_name.to_string(),
+                pos,
+                item_rects: Vec::new(),
+            },
+        );
+    });
+}
+
+pub(super) fn artist_context_menu_ui(
+    ctx: &egui::Context,
+    language: Language,
+) -> Option<(ArtistContextMenuAction, String, String)> {
+    let mut state =
+        ctx.data(|data| data.get_temp::<ArtistContextMenuState>(artist_context_menu_id()))?;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        ctx.data_mut(|data| data.remove::<ArtistContextMenuState>(artist_context_menu_id()));
+        return None;
+    }
+    let items = [
+        (
+            tr(language, "Wave by the artist"),
+            ArtistContextMenuAction::Wave,
+        ),
+        (
+            tr(language, "Like the artist"),
+            ArtistContextMenuAction::Like,
+        ),
+        (
+            tr(language, "Dislike the artist"),
+            ArtistContextMenuAction::Dislike,
+        ),
+    ];
+    let render_items: Vec<(&str, bool)> = items.iter().map(|(label, _)| (*label, true)).collect();
+    let render = context_menu_render_ui(
+        ctx,
+        egui::Id::unique("rump_artist_context_menu_area"),
+        state.pos,
+        &render_items,
+        !state.item_rects.is_empty(),
+    );
+    if let Some(index) = render.clicked_item {
+        ctx.data_mut(|data| data.remove::<ArtistContextMenuState>(artist_context_menu_id()));
+        return Some((
+            items[index].1,
+            state.artist_id.clone(),
+            state.artist_name.clone(),
+        ));
+    }
+    if render.close {
+        ctx.data_mut(|data| data.remove::<ArtistContextMenuState>(artist_context_menu_id()));
+        return None;
+    }
+    state.item_rects = render.item_rects;
+    ctx.data_mut(|data| data.insert_temp(artist_context_menu_id(), state));
     None
 }

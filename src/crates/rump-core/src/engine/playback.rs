@@ -27,6 +27,7 @@ impl Inner {
                     return;
                 }
                 self.persist_last_playback();
+                self.save_external_queue();
                 self.emit_state();
                 if let Some(track) = current {
                     if self.record_history(&track) {
@@ -94,6 +95,7 @@ impl Inner {
                 if accepted {
                     self.progress.reset();
                     self.tap.reset();
+                    self.save_external_queue();
                     self.emit_state();
                 }
             }
@@ -116,6 +118,10 @@ impl Inner {
                 self.cache.ensure_remote(&track.id, &url, &[], "mp3").await
             }
             TrackSource::Url { url } => self.cache.ensure_remote(&track.id, url, &[], "mp3").await,
+            TrackSource::Unavailable => Err(RumpError::NotFound(format!(
+                "track '{}' is unavailable on Yandex Music",
+                track.title
+            ))),
         }
     }
 
@@ -124,6 +130,7 @@ impl Inner {
     }
 
     pub(super) async fn load_and_play_at(&self, index: usize, start_ms: u64) -> Result<()> {
+        self.clear_pending_playback();
         let (playback_id, track) = {
             let mut state = self.lock_state();
             let track = {
@@ -134,6 +141,12 @@ impl Inner {
                         list.len()
                     )));
                 };
+                if !track.is_playable() {
+                    return Err(RumpError::NotFound(format!(
+                        "track '{}' is unavailable on Yandex Music",
+                        track.title
+                    )));
+                }
                 track
             };
             state.radio_generation = state.radio_generation.wrapping_add(1);
@@ -220,6 +233,10 @@ impl Inner {
                 PlaybackStatus::Paused | PlaybackStatus::Loading => {
                     if let Some(start_ms) = state.resume_ms
                         && let Some(index) = state.active_list().current_index()
+                        && state
+                            .active_list()
+                            .track(index)
+                            .is_some_and(Track::is_playable)
                     {
                         state.status = PlaybackStatus::Loading;
                         Action::Load(Some(index), start_ms)
@@ -229,11 +246,15 @@ impl Inner {
                     }
                 }
                 PlaybackStatus::Stopped => {
-                    let active = state.active_list();
-                    let index = active
-                        .current_index()
-                        .or_else(|| (!active.is_empty()).then_some(0));
-                    let start_ms = state.resume_ms.unwrap_or(0);
+                    let current_index = state.active_list().current_index();
+                    let start =
+                        current_index.or_else(|| (!state.active_list().is_empty()).then_some(0));
+                    let index = start.and_then(|start| state.playable_index_from(start));
+                    let start_ms = if index == current_index {
+                        state.resume_ms.unwrap_or(0)
+                    } else {
+                        0
+                    };
                     Action::Load(index, start_ms)
                 }
             }
@@ -267,12 +288,14 @@ impl Inner {
             self.send(AudioCommand::Pause);
             self.emit_state();
             self.persist_last_playback();
+            self.save_external_queue();
         }
         Ok(())
     }
 
     pub(super) async fn stop(&self) {
         self.persist_last_playback();
+        self.save_external_queue();
         {
             let mut state = self.lock_state();
             state.playback_id = self.next_playback_id();
@@ -289,7 +312,7 @@ impl Inner {
     }
 
     pub(super) async fn queue_play(&self, index: usize) -> Result<()> {
-        {
+        let target = {
             let mut state = self.lock_state();
             if index >= state.queue.len() {
                 return Err(RumpError::Invalid(format!(
@@ -298,8 +321,11 @@ impl Inner {
                 )));
             }
             state.transient = None;
-        }
-        self.load_and_play(index).await
+            state
+                .playable_index_from(index)
+                .ok_or_else(|| RumpError::NotFound("no playable tracks in the queue".into()))?
+        };
+        self.load_and_play(target).await
     }
 
     pub(super) async fn next(&self) -> Result<()> {
@@ -348,6 +374,7 @@ impl Inner {
         self.progress.set_position(target);
         self.send(AudioCommand::Seek { ms: target });
         self.emit_state();
+        self.save_external_queue();
     }
 
     pub(super) fn set_volume(&self, volume: u8) {
@@ -373,6 +400,15 @@ impl Inner {
 
     pub(super) fn set_repeat(&self, mode: RepeatMode) {
         lock(&self.state).repeat = mode;
+        {
+            let mut settings = lock(&self.settings);
+            if settings.repeat != mode {
+                settings.repeat = mode;
+                if let Err(err) = settings.save_to(&self.paths) {
+                    tracing::warn!(error = %err, "failed to save settings");
+                }
+            }
+        }
         self.emit_state();
     }
 
@@ -384,6 +420,15 @@ impl Inner {
                 state.reset_shuffle_for_active();
             } else {
                 state.shuffle_cursor.clear();
+            }
+        }
+        {
+            let mut settings = lock(&self.settings);
+            if settings.shuffle != enabled {
+                settings.shuffle = enabled;
+                if let Err(err) = settings.save_to(&self.paths) {
+                    tracing::warn!(error = %err, "failed to save settings");
+                }
             }
         }
         self.emit_state();
@@ -412,7 +457,18 @@ impl Inner {
         start: Option<usize>,
         source: Option<String>,
     ) -> Result<()> {
-        self.play_tracks_mode(tracks, start, source, None, true)
+        self.play_tracks_mode(tracks, start, source, None, None, true)
+            .await
+    }
+
+    pub(super) async fn play_tracks_with_title(
+        &self,
+        tracks: Vec<Track>,
+        start: Option<usize>,
+        source: Option<String>,
+        title: Option<String>,
+    ) -> Result<()> {
+        self.play_tracks_mode(tracks, start, source, title, None, true)
             .await
     }
 
@@ -422,7 +478,7 @@ impl Inner {
         start: Option<usize>,
         source: Option<String>,
     ) -> Result<()> {
-        self.play_tracks_mode(tracks, start, source, None, false)
+        self.play_tracks_mode(tracks, start, source, None, None, false)
             .await
     }
 
@@ -437,6 +493,7 @@ impl Inner {
             tracks,
             start,
             Some("playlist".into()),
+            None,
             Some(PlaylistOrigin::new(uid, kind)),
             true,
         )
@@ -448,15 +505,19 @@ impl Inner {
         tracks: Vec<Track>,
         start: Option<usize>,
         source: Option<String>,
+        title: Option<String>,
         playlist: Option<PlaylistOrigin>,
         replace_queue: bool,
     ) -> Result<()> {
         if tracks.is_empty() {
             return Err(RumpError::Invalid("no tracks to play".into()));
         }
-        let start_index = start.unwrap_or(0).min(tracks.len() - 1);
+        let requested = start.unwrap_or(0).min(tracks.len() - 1);
+        let Some(start_index) = State::playable_index_in(&tracks, requested) else {
+            return Err(RumpError::NotFound("no playable tracks to play".into()));
+        };
         if replace_queue {
-            self.replace_queue(tracks, start_index, source, playlist);
+            self.replace_queue(tracks, start_index, source, title, playlist);
         } else {
             self.replace_transient(tracks, start_index, source);
         }

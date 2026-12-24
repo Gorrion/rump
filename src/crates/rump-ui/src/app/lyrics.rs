@@ -8,7 +8,9 @@ impl RumpApp {
         let reply = match rx.try_recv() {
             Ok(reply) => Some(Ok(reply)),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err("lyrics worker stopped".to_string())),
+            Err(TryRecvError::Disconnected) => {
+                Some(Err(tr(self.language(), "lyrics worker stopped").to_string()))
+            }
         };
         let Some(reply) = reply else {
             return;
@@ -67,7 +69,7 @@ impl RumpApp {
         }
         let viewport_id = egui::ViewportId::from_hash_of("rump_lyrics_viewport");
         let builder = egui::ViewportBuilder::default()
-            .with_title("Rump Lyrics")
+            .with_title(tr(self.language(), "Rump Lyrics"))
             .with_app_id("rump-lyrics")
             .with_icon(Arc::new(crate::brand::window_icon()))
             .with_inner_size([420.0, 560.0])
@@ -90,6 +92,7 @@ impl RumpApp {
         });
         if close_requested {
             self.show_lyrics_window = false;
+            self.persist_windows();
             self.lyrics_window_active = None;
             if !self.show_lyrics {
                 self.lyrics_parsed = ParsedLyrics::default();
@@ -102,6 +105,7 @@ impl RumpApp {
     }
 
     pub(super) fn lyrics_window_ui(&mut self, ui: &mut egui::Ui) {
+        let language = self.language();
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
         let available = ui.available_size();
         let scale = ((available.x / 420.0) * (available.y / 560.0))
@@ -122,7 +126,7 @@ impl RumpApp {
                             .size(14.0 * scale)
                             .color(TEXT_COLOR),
                     );
-                    let artist = track.artist_line();
+                    let artist = super::text::artist_line(track, language);
                     if !artist.is_empty() {
                         ui.add_space(2.0 * scale);
                         ui.label(
@@ -134,7 +138,7 @@ impl RumpApp {
                 }
                 None => {
                     ui.label(
-                        egui::RichText::new("No track playing")
+                        egui::RichText::new(tr(language, "No track playing"))
                             .size(12.0 * scale)
                             .color(MUTED_COLOR),
                     );
@@ -145,9 +149,9 @@ impl RumpApp {
         let parsed = self.lyrics_parsed.clone();
         if parsed.lines.is_empty() {
             let message = if self.lyrics_pending.is_some() {
-                "Loading lyrics..."
+                tr(language, "Loading lyrics...")
             } else {
-                "No lyrics for this track"
+                tr(language, "No lyrics for this track")
             };
             egui::Frame::new()
                 .inner_margin(margin(14.0, 14.0))
@@ -513,7 +517,12 @@ pub(super) fn paint_lyrics_overlay(
 
 /// Small button in the trailing gutter of the lyrics panel that opens the
 /// full lyrics window.
-pub(super) fn lyrics_full_button_ui(ui: &mut egui::Ui, panel: egui::Rect, scale: f32) -> bool {
+pub(super) fn lyrics_full_button_ui(
+    ui: &mut egui::Ui,
+    panel: egui::Rect,
+    scale: f32,
+    language: Language,
+) -> bool {
     let content = panel.shrink2(LYRICS_PANEL_PADDING * scale);
     let size = LYRICS_ACTION_SIZE * scale;
     let top = (content.center().y - size / 2.0)
@@ -560,7 +569,7 @@ pub(super) fn lyrics_full_button_ui(ui: &mut egui::Ui, panel: egui::Rect, scale:
     painter.line_segment([a, a + egui::vec2(0.0, -d * 0.75)], stroke);
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Open full lyrics")
+        .on_hover_text(tr(language, "Open full lyrics"))
         .clicked()
 }
 

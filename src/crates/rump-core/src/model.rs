@@ -9,9 +9,17 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TrackSource {
-    Local { path: PathBuf },
-    Yandex { track_id: String },
-    Url { url: String },
+    Local {
+        path: PathBuf,
+    },
+    Yandex {
+        track_id: String,
+    },
+    Url {
+        url: String,
+    },
+    /// Placeholder for a requested song that no provider can play.
+    Unavailable,
 }
 
 /// Shared, immutable track payload backing [`Track`].
@@ -114,6 +122,26 @@ impl Track {
         })
     }
 
+    pub fn unavailable(title: impl Into<String>, artists: Vec<String>) -> Self {
+        let title = title.into();
+        let id = format!("unavailable:{}:{}", artists.join(" "), title);
+        Self::from(TrackData {
+            id,
+            title,
+            artists,
+            artist_id: None,
+            album: None,
+            album_id: None,
+            duration_ms: 0,
+            cover_url: None,
+            source: TrackSource::Unavailable,
+        })
+    }
+
+    pub fn is_playable(&self) -> bool {
+        !matches!(&self.source, TrackSource::Unavailable)
+    }
+
     pub fn artist_line(&self) -> String {
         if self.artists.is_empty() {
             "Unknown artist".to_string()
@@ -194,6 +222,8 @@ pub struct PlayerSnapshot {
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
+    pub queue_title: Option<String>,
+    #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
     pub audio_backend: Option<String>,
@@ -210,6 +240,8 @@ pub struct PlayerSnapshot {
     pub equalizer: EqualizerSettings,
     #[serde(default)]
     pub remember_last_played: bool,
+    #[serde(default)]
+    pub mcp_enabled: bool,
 }
 
 pub const EQUALIZER_BAND_COUNT: usize = 10;
@@ -333,6 +365,17 @@ pub struct PlaylistSummary {
     pub uid: String,
     pub kind: String,
     pub title: String,
+}
+
+/// Personalized Yandex wave offered by the wheel (`/wheel/new`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaveSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub seeds: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

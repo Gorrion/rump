@@ -2,31 +2,74 @@ use super::lyrics::{
     LYRICS_FONT_MAX, LYRICS_FONT_MIN, LyricLine, lyric_font_size, lyric_line_index, parse_lyrics,
     upcoming_lyric_line, with_estimated_timing,
 };
-use super::text::{is_current_track, playlist_matches, track_display};
+use super::text::{is_current_track, playlist_matches, track_display, wave_by_artist_label};
 use super::widgets::queue_follow_scroll_offset;
 use super::yandex::{
-    add_targets_selected_playlist, reloads_playlist_on_refresh, reselect_reloads_playlist,
+    add_targets_selected_playlist, external_queue_title, refresh_playlist_autoplay,
+    reselect_reloads_playlist,
 };
 use super::*;
 
 #[test]
-fn refresh_reloads_selected_playlist_except_my_wave() {
-    assert!(!reloads_playlist_on_refresh(&SelectedPlaylist::MyWave));
-    assert!(reloads_playlist_on_refresh(&SelectedPlaylist::Liked));
-    assert!(reloads_playlist_on_refresh(&SelectedPlaylist::Disliked));
-    assert!(reloads_playlist_on_refresh(&SelectedPlaylist::User {
-        uid: "1".into(),
-        kind: "3".into(),
-        title: "Road Trip".into(),
-    }));
-    assert!(reloads_playlist_on_refresh(&SelectedPlaylist::Wave {
+fn fitted_viz_height_keeps_playlist_visible() {
+    let fixed = super::PLAYLIST_GAP + (super::VIZ_FRAME_ESTIMATE - super::VIZ_HEIGHT);
+    let available = 400.0;
+    let fitted = super::RumpApp::fitted_viz_height(available, 320.0, true, false);
+    assert!((fitted - (available - fixed - super::MIN_PLAYLIST_HEIGHT)).abs() < 0.01);
+    assert!(available - fixed - fitted >= super::MIN_PLAYLIST_HEIGHT - 0.01);
+    assert_eq!(
+        super::RumpApp::fitted_viz_height(900.0, 320.0, true, false),
+        320.0
+    );
+    assert_eq!(
+        super::RumpApp::fitted_viz_height(400.0, 120.0, false, false),
+        0.0
+    );
+}
+
+#[test]
+fn fitted_viz_height_respects_equalizer_reserve() {
+    let available = 400.0;
+    let plain = super::RumpApp::fitted_viz_height(available, 320.0, true, false);
+    let with_eq = super::RumpApp::fitted_viz_height(available, 320.0, true, true);
+    assert!(with_eq < plain);
+    assert!((plain - with_eq - (super::PLAYLIST_GAP + super::EQ_FRAME_ESTIMATE)).abs() < 0.01);
+}
+
+#[test]
+fn refreshing_a_playing_wave_playlist_autoplays_the_new_wave() {
+    let wave = SelectedPlaylist::Wave {
         track_id: "42".into(),
         label: "Wave".into(),
-    }));
-    assert!(reloads_playlist_on_refresh(&SelectedPlaylist::Chart {
-        chart_type: "russia".into(),
-        title: "Chart: Russia".into(),
-    }));
+    };
+    let preset = SelectedPlaylist::PresetWave {
+        id: "diversity:discover".into(),
+        title: "Незнакомое".into(),
+        seeds: vec!["diversity:discover".into()],
+    };
+    assert!(refresh_playlist_autoplay(&SelectedPlaylist::MyWave, true));
+    assert!(refresh_playlist_autoplay(&wave, true));
+    assert!(refresh_playlist_autoplay(&preset, true));
+    assert!(!refresh_playlist_autoplay(&SelectedPlaylist::MyWave, false));
+    assert!(!refresh_playlist_autoplay(&wave, false));
+    assert!(!refresh_playlist_autoplay(&preset, false));
+    assert!(!refresh_playlist_autoplay(&SelectedPlaylist::Liked, true));
+    assert!(!refresh_playlist_autoplay(&SelectedPlaylist::Disliked, true));
+    assert!(!refresh_playlist_autoplay(
+        &SelectedPlaylist::User {
+            uid: "1".into(),
+            kind: "3".into(),
+            title: "Road Trip".into(),
+        },
+        true
+    ));
+    assert!(!refresh_playlist_autoplay(
+        &SelectedPlaylist::Chart {
+            chart_type: "russia".into(),
+            title: "Chart: Russia".into(),
+        },
+        true
+    ));
 }
 
 #[test]
@@ -55,11 +98,44 @@ fn reselecting_active_playlist_reloads_in_place() {
     assert!(!reselect_reloads_playlist(Some(&liked), &liked, false));
     assert!(!reselect_reloads_playlist(Some(&liked), &other, true));
     assert!(!reselect_reloads_playlist(None, &liked, true));
-    assert!(!reselect_reloads_playlist(
+    assert!(reselect_reloads_playlist(
         Some(&SelectedPlaylist::MyWave),
         &SelectedPlaylist::MyWave,
         true
     ));
+}
+
+#[test]
+fn external_queue_titles_describe_loaded_chart_or_mcp_playlist() {
+    assert_eq!(
+        external_queue_title(
+            Some("chart"),
+            Some("Apple Music Top Songs — US"),
+            Language::English
+        )
+        .as_deref(),
+        Some("Apple Music Top Songs — US")
+    );
+    assert_eq!(
+        external_queue_title(Some("song-list"), None, Language::English).as_deref(),
+        Some("MCP playlist")
+    );
+    assert_eq!(
+        external_queue_title(Some("song-list"), Some("Road Trip"), Language::English).as_deref(),
+        Some("MCP playlist: Road Trip")
+    );
+    assert_eq!(
+        external_queue_title(Some("song-list"), None, Language::Russian).as_deref(),
+        Some("Плейлист MCP")
+    );
+    assert_eq!(
+        external_queue_title(Some("mywave"), None, Language::English),
+        None
+    );
+    assert_eq!(
+        external_queue_title(Some("chart"), None, Language::English),
+        None
+    );
 }
 
 #[test]
@@ -72,9 +148,21 @@ fn playlist_filter_matches_case_insensitively() {
 }
 
 #[test]
+fn artist_wave_label_uses_artist_name() {
+    assert_eq!(
+        wave_by_artist_label("Radiohead", Language::English),
+        "Wave by the Radiohead"
+    );
+    assert_eq!(
+        wave_by_artist_label("Radiohead", Language::Russian),
+        "Волна по исполнителю Radiohead"
+    );
+}
+
+#[test]
 fn track_display_uses_artist_only_when_present() {
     let local = Track::local(PathBuf::from("/music/song.flac"), "Song", 1000);
-    assert_eq!(track_display(&local), "Song");
+    assert_eq!(track_display(&local, Language::English), "Song");
     let yandex = Track::yandex(
         "1",
         "Song",
@@ -85,7 +173,7 @@ fn track_display_uses_artist_only_when_present() {
         1000,
         None,
     );
-    assert_eq!(track_display(&yandex), "Song — Artist");
+    assert_eq!(track_display(&yandex, Language::English), "Song — Artist");
 }
 
 #[test]

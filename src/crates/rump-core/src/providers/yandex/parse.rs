@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use crate::model::{AlbumSummary, SearchResult, SearchResultKind, Track};
+use crate::model::{AlbumSummary, SearchResult, SearchResultKind, Track, WaveSummary};
 use crate::providers::yandex::client::value_to_string;
 
 use super::{ARTIST_ALBUMS_LIMIT, SEARCH_CATALOG_LIMIT};
@@ -91,6 +91,60 @@ pub(super) fn parse_sequence_tracks(value: &Value) -> Vec<Track> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+pub(super) fn parse_wheel_waves(value: &Value) -> Vec<WaveSummary> {
+    let mut seen = HashSet::new();
+    value
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("WAVE"))
+        .filter_map(|item| {
+            let wave = item.pointer("/data/wave")?;
+            let name = wave
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())?;
+            let seeds: Vec<String> = wave
+                .get("seeds")
+                .and_then(Value::as_array)?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|seed| !seed.is_empty())
+                .map(String::from)
+                .collect();
+            if seeds.is_empty() {
+                return None;
+            }
+            let id = item
+                .get("id")
+                .or_else(|| wave.get("id"))
+                .and_then(value_to_string)
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| seeds[0].clone());
+            if !seen.insert(id.clone()) {
+                return None;
+            }
+            let description = wave
+                .get("description")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("description").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            Some(WaveSummary {
+                id,
+                name: name.to_string(),
+                description,
+                seeds,
+            })
+        })
+        .collect()
 }
 
 pub(super) fn parse_playlist_track_ids(value: &Value) -> Vec<String> {

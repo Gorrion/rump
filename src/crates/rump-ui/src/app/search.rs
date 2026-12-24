@@ -1,4 +1,6 @@
-use super::dialogs::song_row_interaction;
+use super::dialogs::{
+    context_menu_blocks_pointer, request_artist_context_menu, song_row_interaction,
+};
 use super::text::{is_current_track, track_display, truncate};
 use super::widgets::{
     tree_error_row, tree_expand_button, tree_icon, tree_indent, tree_label_button,
@@ -32,7 +34,7 @@ impl RumpApp {
             .artists
             .first()
             .cloned()
-            .unwrap_or_else(|| "Unknown artist".to_string());
+            .unwrap_or_else(|| tr(self.language(), "Unknown artist").to_string());
         self.open_search_entity(SearchResult {
             kind: SearchResultKind::Artist,
             id,
@@ -47,7 +49,7 @@ impl RumpApp {
         let name = track
             .album
             .clone()
-            .unwrap_or_else(|| "Unknown album".to_string());
+            .unwrap_or_else(|| tr(self.language(), "Unknown album").to_string());
         self.open_search_entity(SearchResult {
             kind: SearchResultKind::Album,
             id,
@@ -125,9 +127,11 @@ impl RumpApp {
                                 Ok(value) => {
                                     match serde_json::from_value::<Vec<AlbumSummary>>(value) {
                                         Ok(albums) => LoadState::Loaded(albums),
-                                        Err(err) => {
-                                            LoadState::Failed(format!("invalid albums: {err}"))
-                                        }
+                                        Err(err) => LoadState::Failed(tr_fmt(
+                                            self.language(),
+                                            "invalid albums: {}",
+                                            &[&err.to_string()],
+                                        )),
                                     }
                                 }
                                 Err(err) => LoadState::Failed(err),
@@ -138,7 +142,11 @@ impl RumpApp {
                             let state = match reply {
                                 Ok(value) => match serde_json::from_value::<Vec<Track>>(value) {
                                     Ok(tracks) => LoadState::Loaded(tracks),
-                                    Err(err) => LoadState::Failed(format!("invalid tracks: {err}")),
+                                    Err(err) => LoadState::Failed(tr_fmt(
+                                        self.language(),
+                                        "invalid tracks: {}",
+                                        &[&err.to_string()],
+                                    )),
                                 },
                                 Err(err) => LoadState::Failed(err),
                             };
@@ -160,7 +168,7 @@ impl RumpApp {
                 }
                 Err(TryRecvError::Empty) => remaining.push(load),
                 Err(TryRecvError::Disconnected) => {
-                    let message = "request cancelled".to_string();
+                    let message = tr(self.language(), "request cancelled").to_string();
                     match load.kind {
                         PendingLoadKind::ArtistAlbums(id) => {
                             self.artist_albums.insert(id, LoadState::Failed(message));
@@ -311,14 +319,15 @@ impl RumpApp {
     }
 
     pub(super) fn search_tab(&mut self, ui: &mut egui::Ui) {
+        let language = self.language();
         let service = self.service;
         let yandex = self.snapshot.yandex_configured;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let width = (ui.available_width() - 26.0).max(80.0);
             let hint = match service {
-                Service::Yandex => "Search Yandex Music",
-                Service::Local => "Search local tracks",
+                Service::Yandex => tr(language, "Search Yandex Music"),
+                Service::Local => tr(language, "Search local tracks"),
             };
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.search_query)
@@ -331,7 +340,7 @@ impl RumpApp {
                 .add(
                     IconButton::new(Icon::Search, egui::vec2(22.0, 18.0))
                         .enabled(!self.searching)
-                        .tooltip("Search"),
+                        .tooltip(tr(language, "Search")),
                 )
                 .clicked();
             if (enter || clicked) && !self.search_query.trim().is_empty() {
@@ -341,7 +350,11 @@ impl RumpApp {
         if self.searching {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(11.0));
-                ui.label(egui::RichText::new("Searching...").weak().size(10.0));
+                ui.label(
+                    egui::RichText::new(tr(language, "Searching..."))
+                        .weak()
+                        .size(10.0),
+                );
             });
         }
         if let Some(err) = &self.search_error {
@@ -353,9 +366,12 @@ impl RumpApp {
         }
         if service == Service::Yandex && !yandex {
             ui.label(
-                egui::RichText::new("Yandex Music is not connected. Log in to search.")
-                    .weak()
-                    .size(10.5),
+                egui::RichText::new(tr(
+                    language,
+                    "Yandex Music is not connected. Log in to search.",
+                ))
+                .weak()
+                .size(10.5),
             );
             return;
         }
@@ -386,6 +402,7 @@ impl RumpApp {
         actions: &mut Vec<SearchAction>,
         selection: &mut SongSelectionState,
     ) {
+        let language = self.language();
         let artists: Vec<&SearchResult> = response
             .catalog
             .iter()
@@ -404,7 +421,7 @@ impl RumpApp {
                 self.search_group_ui(
                     ui,
                     SearchNodeKey::GroupArtists,
-                    "Artists",
+                    tr(language, "Artists"),
                     artists.len(),
                     actions,
                     |ui, actions| {
@@ -426,7 +443,7 @@ impl RumpApp {
                 self.search_group_ui(
                     ui,
                     SearchNodeKey::GroupAlbums,
-                    "Albums",
+                    tr(language, "Albums"),
                     albums.len(),
                     actions,
                     |ui, actions| {
@@ -448,13 +465,13 @@ impl RumpApp {
                 self.search_group_ui(
                     ui,
                     SearchNodeKey::GroupSongs,
-                    "Songs",
+                    tr(language, "Songs"),
                     response.tracks.len(),
                     actions,
                     |ui, actions| {
                         let scope = SelectionScope::SearchSongs;
                         for (index, track) in response.tracks.iter().enumerate() {
-                            let label = track_display(track);
+                            let label = track_display(track, language);
                             let is_current = is_current_track(self.snapshot.track.as_ref(), track);
                             let is_selected = selection.is_selected(&scope, index);
                             let row = tree_song_row(ui, 1, &label, is_current, is_selected);
@@ -481,7 +498,11 @@ impl RumpApp {
         }
 
         if !any_group {
-            ui.label(egui::RichText::new("No matches.").weak().size(10.5));
+            ui.label(
+                egui::RichText::new(tr(language, "No matches."))
+                    .weak()
+                    .size(10.5),
+            );
         }
     }
 
@@ -495,7 +516,7 @@ impl RumpApp {
         self.search_group_ui(
             ui,
             SearchNodeKey::GroupLocal,
-            "Local",
+            tr(self.language(), "Local"),
             response.local.len(),
             actions,
             |ui, actions| {
@@ -530,11 +551,11 @@ impl RumpApp {
         let expanded = self.search_tree_expanded.contains(&key);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 1.0);
-            tree_expand_button(ui, &key, expanded, actions);
+            tree_expand_button(ui, &key, expanded, self.language(), actions);
             tree_icon(ui, Icon::Folder, MUTED_COLOR);
             let text = format!("{label} ({count})");
             if tree_label_button(ui, &text, false, false)
-                .on_hover_text("Show/hide results")
+                .on_hover_text(tr(self.language(), "Show/hide results"))
                 .clicked()
             {
                 actions.push(SearchAction::Toggle(key.clone()));
@@ -559,12 +580,16 @@ impl RumpApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 1.0);
             tree_indent(ui, depth);
-            tree_expand_button(ui, &key, expanded, actions);
+            tree_expand_button(ui, &key, expanded, self.language(), actions);
             tree_icon(ui, Icon::Artist, MUTED_COLOR);
-            if tree_label_button(ui, name, false, false)
-                .on_hover_text("Play artist top tracks")
-                .clicked()
-            {
+            let label = tree_label_button(ui, name, false, false).on_hover_text(tr(
+                self.language(),
+                "Play artist top tracks\nRight-click for artist actions",
+            ));
+            if label.secondary_clicked() {
+                request_artist_context_menu(ui, &label, id, name);
+            }
+            if label.clicked() && !context_menu_blocks_pointer(ui.ctx()) {
                 actions.push(SearchAction::PlayArtist(id.to_string()));
             }
         });
@@ -572,11 +597,11 @@ impl RumpApp {
             return;
         }
         match self.artist_albums.get(id) {
-            None | Some(LoadState::Loading) => tree_loading_row(ui, depth + 1),
+            None | Some(LoadState::Loading) => tree_loading_row(ui, depth + 1, self.language()),
             Some(LoadState::Failed(err)) => tree_error_row(ui, depth + 1, err),
             Some(LoadState::Loaded(albums)) => {
                 if albums.is_empty() {
-                    tree_note_row(ui, depth + 1, "No albums");
+                    tree_note_row(ui, depth + 1, tr(self.language(), "No albums"));
                 } else {
                     for album in albums {
                         self.search_album_row_ui(
@@ -602,15 +627,18 @@ impl RumpApp {
         actions: &mut Vec<SearchAction>,
         selection: &mut SongSelectionState,
     ) {
+        let language = self.language();
         let key = SearchNodeKey::Album(id.to_string());
         let expanded = self.search_tree_expanded.contains(&key);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 1.0);
             tree_indent(ui, depth);
-            tree_expand_button(ui, &key, expanded, actions);
+            tree_expand_button(ui, &key, expanded, self.language(), actions);
             tree_icon(ui, Icon::Album, MUTED_COLOR);
-            let label = tree_label_button(ui, title, false, false)
-                .on_hover_text("Play album (Shift+click selects all songs)");
+            let label = tree_label_button(ui, title, false, false).on_hover_text(tr(
+                self.language(),
+                "Play album (Shift+click selects all songs)",
+            ));
             if label.clicked() {
                 let shift = ui.input(|input| input.modifiers.shift);
                 if shift {
@@ -624,15 +652,15 @@ impl RumpApp {
             return;
         }
         match self.album_tracks.get(id) {
-            None | Some(LoadState::Loading) => tree_loading_row(ui, depth + 1),
+            None | Some(LoadState::Loading) => tree_loading_row(ui, depth + 1, self.language()),
             Some(LoadState::Failed(err)) => tree_error_row(ui, depth + 1, err),
             Some(LoadState::Loaded(tracks)) => {
                 if tracks.is_empty() {
-                    tree_note_row(ui, depth + 1, "No tracks");
+                    tree_note_row(ui, depth + 1, tr(self.language(), "No tracks"));
                 } else {
                     let scope = SelectionScope::AlbumTracks(id.to_string());
                     for (index, track) in tracks.iter().enumerate() {
-                        let label = track_display(track);
+                        let label = track_display(track, language);
                         let is_current = is_current_track(self.snapshot.track.as_ref(), track);
                         let is_selected = selection.is_selected(&scope, index);
                         let row = tree_song_row(ui, depth + 1, &label, is_current, is_selected);
@@ -655,7 +683,10 @@ impl RumpApp {
 pub(super) fn track_matches_service(track: &Track, service: Service) -> bool {
     match service {
         Service::Local => matches!(track.source, TrackSource::Local { .. }),
-        Service::Yandex => matches!(track.source, TrackSource::Yandex { .. }),
+        Service::Yandex => matches!(
+            track.source,
+            TrackSource::Yandex { .. } | TrackSource::Unavailable
+        ),
     }
 }
 
@@ -663,11 +694,15 @@ pub(super) fn service_tabs_ui(
     ui: &mut egui::Ui,
     current: Service,
     yandex_configured: bool,
+    language: Language,
 ) -> Option<Service> {
     let mut requested = None;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        for (service, label) in [(Service::Yandex, "Yandex"), (Service::Local, "Local")] {
+        for (service, label) in [
+            (Service::Yandex, tr(language, "Yandex")),
+            (Service::Local, tr(language, "Local")),
+        ] {
             let response = ui.add(
                 egui::Button::new(egui::RichText::new(label).size(10.0))
                     .selected(current == service)
@@ -675,9 +710,9 @@ pub(super) fn service_tabs_ui(
             );
             let response = if service == Service::Yandex {
                 if yandex_configured {
-                    response.on_hover_text("YM connected")
+                    response.on_hover_text(tr(language, "YM connected"))
                 } else {
-                    response.on_hover_text("Yandex Music is not connected")
+                    response.on_hover_text(tr(language, "Yandex Music is not connected"))
                 }
             } else {
                 response

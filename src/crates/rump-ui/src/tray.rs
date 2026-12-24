@@ -9,6 +9,8 @@ use rump_core::{PlaybackStatus, RepeatMode, TrackSource};
 use serde_json::{Value, json};
 
 use crate::brand::render_icon_argb;
+use crate::i18n::{tr, tr_fmt};
+use crate::prefs::Language;
 use crate::state::{SharedModel, UiCommand, lock_model};
 
 const ICON_SIZES: [i32; 4] = [22, 32, 48, 64];
@@ -108,17 +110,23 @@ impl RumpTray {
     }
 
     fn tooltip_description(&self) -> String {
+        let language = lock_model(&self.shared).language;
         if !self.connected {
-            return "Connecting to rumpd...".to_string();
+            return tr(language, "Connecting to rumpd...").to_string();
         }
         if self.title.is_empty() {
-            return "Idle".to_string();
+            return tr(language, "Idle").to_string();
         }
+        let subtitle = if self.subtitle.is_empty() {
+            tr(language, "Unknown artist").to_string()
+        } else {
+            self.subtitle.clone()
+        };
         let state = match self.status {
-            PlaybackStatus::Stopped => "Stopped",
-            PlaybackStatus::Loading => "Loading",
-            PlaybackStatus::Playing => "Playing",
-            PlaybackStatus::Paused => "Paused",
+            PlaybackStatus::Stopped => tr(language, "Stopped"),
+            PlaybackStatus::Loading => tr(language, "Loading"),
+            PlaybackStatus::Playing => tr(language, "Playing"),
+            PlaybackStatus::Paused => tr(language, "Paused"),
         };
         let position = if self.duration_ms > 0 {
             format!(
@@ -131,11 +139,7 @@ impl RumpTray {
         } else {
             String::new()
         };
-        if self.subtitle.is_empty() {
-            format!("{} ({state}){position}", self.title)
-        } else {
-            format!("{} — {} ({state}){position}", self.subtitle, self.title)
-        }
+        format!("{subtitle} — {} ({state}){position}", self.title)
     }
 }
 
@@ -197,24 +201,33 @@ impl Tray for RumpTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
+        let language = lock_model(&self.shared).language;
         let playing = self.status == PlaybackStatus::Playing;
         let has_duration = self.duration_ms > 0;
         let position_line = if has_duration {
-            format!(
+            tr_fmt(
+                language,
                 "Position: {} / {}",
-                format_duration(self.position_ms),
-                format_duration(self.duration_ms)
+                &[
+                    &format_duration(self.position_ms),
+                    &format_duration(self.duration_ms),
+                ],
             )
         } else {
-            format!("Position: {}", format_duration(self.position_ms))
+            format!(
+                "{} {}",
+                tr(language, "Position:"),
+                format_duration(self.position_ms)
+            )
         };
         let mut items: Vec<MenuItem<Self>> = Vec::new();
         if !self.title.is_empty() {
-            let now_playing = if self.subtitle.is_empty() {
-                self.title.clone()
+            let subtitle = if self.subtitle.is_empty() {
+                tr(language, "Unknown artist")
             } else {
-                format!("{} — {}", self.subtitle, self.title)
+                self.subtitle.as_str()
             };
+            let now_playing = format!("{subtitle} — {}", self.title);
             items.push(
                 StandardItem {
                     label: shorten(&now_playing, 42),
@@ -227,7 +240,7 @@ impl Tray for RumpTray {
         }
         items.push(
             StandardItem {
-                label: if playing { "Pause" } else { "Play" }.to_string(),
+                label: tr(language, if playing { "Pause" } else { "Play" }).to_string(),
                 icon_name: if playing {
                     "media-playback-pause"
                 } else {
@@ -241,7 +254,7 @@ impl Tray for RumpTray {
         );
         items.push(
             StandardItem {
-                label: "Previous".to_string(),
+                label: tr(language, "Previous").to_string(),
                 icon_name: "media-skip-backward".to_string(),
                 activate: Box::new(|tray: &mut Self| tray.send_command("prev", json!({}))),
                 ..Default::default()
@@ -250,7 +263,7 @@ impl Tray for RumpTray {
         );
         items.push(
             StandardItem {
-                label: "Next".to_string(),
+                label: tr(language, "Next").to_string(),
                 icon_name: "media-skip-forward".to_string(),
                 activate: Box::new(|tray: &mut Self| tray.send_command("next", json!({}))),
                 ..Default::default()
@@ -259,7 +272,7 @@ impl Tray for RumpTray {
         );
         items.push(
             StandardItem {
-                label: "Stop".to_string(),
+                label: tr(language, "Stop").to_string(),
                 icon_name: "media-playback-stop".to_string(),
                 activate: Box::new(|tray: &mut Self| tray.send_command("stop", json!({}))),
                 ..Default::default()
@@ -268,7 +281,7 @@ impl Tray for RumpTray {
         );
         items.push(
             StandardItem {
-                label: "Like".to_string(),
+                label: tr(language, "Like").to_string(),
                 icon_name: "favorite".to_string(),
                 enabled: self.can_rate,
                 activate: Box::new(|tray: &mut Self| tray.send_command("like", json!({}))),
@@ -278,7 +291,7 @@ impl Tray for RumpTray {
         );
         items.push(
             StandardItem {
-                label: "Dislike".to_string(),
+                label: tr(language, "Dislike").to_string(),
                 icon_name: "face-sad".to_string(),
                 enabled: self.can_rate,
                 activate: Box::new(|tray: &mut Self| tray.send_command("dislike", json!({}))),
@@ -297,7 +310,7 @@ impl Tray for RumpTray {
         );
         items.push(
             StandardItem {
-                label: "Seek backward 10s".to_string(),
+                label: tr(language, "Seek backward 10s").to_string(),
                 icon_name: "media-seek-backward".to_string(),
                 enabled: has_duration,
                 activate: Box::new(|tray: &mut Self| {
@@ -310,7 +323,7 @@ impl Tray for RumpTray {
         );
         items.push(
             StandardItem {
-                label: "Seek forward 10s".to_string(),
+                label: tr(language, "Seek forward 10s").to_string(),
                 icon_name: "media-seek-forward".to_string(),
                 enabled: has_duration,
                 activate: Box::new(|tray: &mut Self| {
@@ -322,7 +335,7 @@ impl Tray for RumpTray {
             .into(),
         );
         items.push(MenuItem::SubMenu(SubMenu {
-            label: "Seek to".to_string(),
+            label: tr(language, "Seek to").to_string(),
             icon_name: "media-seek-forward".to_string(),
             enabled: has_duration,
             submenu: build_seek_submenu(self.duration_ms),
@@ -331,9 +344,10 @@ impl Tray for RumpTray {
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {
-                label: format!(
+                label: tr_fmt(
+                    language,
                     "Repeat: {} (click to cycle)",
-                    repeat_mode_label(self.repeat)
+                    &[repeat_mode_label(self.repeat, language)],
                 ),
                 icon_name: "media-playlist-repeat".to_string(),
                 activate: Box::new(|tray: &mut Self| {
@@ -345,7 +359,11 @@ impl Tray for RumpTray {
         );
         items.push(
             StandardItem {
-                label: format!("Shuffle: {}", if self.shuffle { "On" } else { "Off" }),
+                label: tr_fmt(
+                    language,
+                    "Shuffle: {}",
+                    &[tr(language, if self.shuffle { "On" } else { "Off" })],
+                ),
                 icon_name: "media-playlist-shuffle".to_string(),
                 activate: Box::new(|tray: &mut Self| {
                     tray.send_command("shuffle", json!({ "enabled": !tray.shuffle }));
@@ -356,7 +374,7 @@ impl Tray for RumpTray {
         );
         items.push(
             StandardItem {
-                label: "Volume +5%".to_string(),
+                label: tr(language, "Volume +5%").to_string(),
                 icon_name: "audio-volume-high".to_string(),
                 activate: Box::new(|tray: &mut Self| {
                     let value = tray.volume.saturating_add(5).min(100);
@@ -368,7 +386,7 @@ impl Tray for RumpTray {
         );
         items.push(
             StandardItem {
-                label: "Volume -5%".to_string(),
+                label: tr(language, "Volume -5%").to_string(),
                 icon_name: "audio-volume-low".to_string(),
                 activate: Box::new(|tray: &mut Self| {
                     let value = tray.volume.saturating_sub(5);
@@ -381,7 +399,7 @@ impl Tray for RumpTray {
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {
-                label: "Show / Hide Window".to_string(),
+                label: tr(language, "Show / Hide Window").to_string(),
                 icon_name: "view-restore".to_string(),
                 activate: Box::new(|tray: &mut Self| tray.request_window(WindowAction::Toggle)),
                 ..Default::default()
@@ -390,7 +408,7 @@ impl Tray for RumpTray {
         );
         items.push(
             StandardItem {
-                label: "Quit Rump".to_string(),
+                label: tr(language, "Quit Rump").to_string(),
                 icon_name: "application-exit".to_string(),
                 activate: Box::new(|tray: &mut Self| tray.request_window(WindowAction::Quit)),
                 ..Default::default()
@@ -441,11 +459,11 @@ fn seek_target_ms(position_ms: u64, delta_ms: i64, duration_ms: u64) -> u64 {
     target.clamp(0, duration_ms as i128) as u64
 }
 
-fn repeat_mode_label(mode: RepeatMode) -> &'static str {
+fn repeat_mode_label(mode: RepeatMode, language: Language) -> &'static str {
     match mode {
-        RepeatMode::Off => "Off",
-        RepeatMode::All => "All",
-        RepeatMode::One => "One",
+        RepeatMode::Off => tr(language, "Off"),
+        RepeatMode::All => tr(language, "All"),
+        RepeatMode::One => tr(language, "One"),
     }
 }
 
@@ -510,8 +528,12 @@ mod tests {
 
     #[test]
     fn repeated_cycle_labels_cover_all_modes() {
-        assert_eq!(repeat_mode_label(RepeatMode::Off), "Off");
-        assert_eq!(repeat_mode_label(RepeatMode::All), "All");
-        assert_eq!(repeat_mode_label(RepeatMode::One), "One");
+        assert_eq!(repeat_mode_label(RepeatMode::Off, Language::English), "Off");
+        assert_eq!(repeat_mode_label(RepeatMode::All, Language::English), "All");
+        assert_eq!(repeat_mode_label(RepeatMode::One, Language::English), "One");
+        assert_eq!(
+            repeat_mode_label(RepeatMode::Off, Language::Russian),
+            "Выкл"
+        );
     }
 }

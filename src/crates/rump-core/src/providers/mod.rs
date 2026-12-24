@@ -80,6 +80,10 @@ pub trait MusicProvider: Send + Sync {
         Err(unsupported(self.id(), "playlist editing"))
     }
 
+    async fn delete_playlist(&self, _uid: &str, _kind: &str) -> Result<()> {
+        Err(unsupported(self.id(), "playlist deletion"))
+    }
+
     async fn remove_track_from_playlist(
         &self,
         _uid: &str,
@@ -107,6 +111,14 @@ pub trait MusicProvider: Send + Sync {
 
     async fn dislike(&self, _track: &Track) -> Result<()> {
         Err(unsupported(self.id(), "dislikes"))
+    }
+
+    async fn like_artist(&self, _artist_id: &str) -> Result<()> {
+        Err(unsupported(self.id(), "artist likes"))
+    }
+
+    async fn dislike_artist(&self, _artist_id: &str) -> Result<()> {
+        Err(unsupported(self.id(), "artist dislikes"))
     }
 
     async fn report_play(&self, _track: &Track) -> Result<()> {

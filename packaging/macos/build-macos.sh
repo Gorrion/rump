@@ -60,7 +60,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 BIN_STAGE="$WORK/bin"
 mkdir -p "$BIN_STAGE"
-for bin in rump-ui rumpd rump; do
+for bin in rump-ui rumpd rump rump-mcp; do
   for target in "${TARGET_LIST[@]}"; do
     src="$WORKSPACE/target/$target/release/$bin"
     if [ ! -f "$src" ]; then
@@ -94,7 +94,7 @@ done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/icon.icns"
 
 sed "s/@VERSION@/$VERSION/g" "$SCRIPT_DIR/Info.plist.in" > "$APP/Contents/Info.plist"
-for bin in rump-ui rumpd rump; do
+for bin in rump-ui rumpd rump rump-mcp; do
   install -m 755 "$BIN_STAGE/$bin" "$APP/Contents/MacOS/$bin"
 done
 install -m 644 "$REPO_ROOT/README.md" "$APP/Contents/Resources/README.md"
@@ -102,7 +102,7 @@ install -m 644 "$REPO_ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
 
 SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 echo "==> Signing Rump.app ($SIGN_IDENTITY)"
-for bin in rump-ui rumpd rump; do
+for bin in rump-ui rumpd rump rump-mcp; do
   codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/MacOS/$bin"
 done
 codesign --force --sign "$SIGN_IDENTITY" "$APP"

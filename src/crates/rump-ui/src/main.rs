@@ -6,6 +6,7 @@ mod brand;
 mod desktop;
 mod equalizer;
 mod hotkeys;
+mod i18n;
 mod icons;
 mod prefs;
 mod state;
@@ -28,8 +29,8 @@ use crate::app::RumpApp;
 use crate::hotkeys::spawn_global_hotkeys;
 use crate::prefs::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, UiState};
 use crate::state::{
-    Model, SharedModel, SpawnedDaemon, UiCommand, socket_connectable, spawn_command_thread,
-    spawn_event_thread,
+    Model, SharedModel, SpawnedDaemon, UiCommand, lock_model, socket_connectable,
+    spawn_command_thread, spawn_event_thread,
 };
 use crate::tray::{WindowAction, spawn_tray};
 
@@ -122,7 +123,8 @@ fn main() {
     let (window_tx, window_rx) = mpsc::channel::<WindowAction>();
 
     // Load persisted UI state before building the viewport so the last window size is restored.
-    let ui_state = UiState::load(&UiState::path());
+    let ui_state = UiState::load_for_startup(&UiState::path());
+    lock_model(&shared).language = ui_state.language;
     let window_size = ui_state.window_size_or_default();
 
     let mut viewport = eframe::egui::ViewportBuilder::default()

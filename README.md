@@ -24,7 +24,7 @@ Rump is a headless-first Rust audio player for desktop Linux, with Windows and m
 - **10-band equalizer** — Winamp-style graphic EQ with preamp, 60 Hz–16 kHz bands at ±12 dB, presets (Flat, Rock, Pop, Jazz, Classical, Dance, Bass, Treble), bypass/reset, processed in the core and persisted in `settings.json`.
 - **Minimal UI** — one compact window with hideable Controls, Playlist, Visualizer, and Equalizer widgets; window size and widget visibility are restored between runs.
 - **Desktop integration** — StatusNotifierItem tray, MPRIS D-Bus service, in-app shortcuts, configurable X11 global hotkeys, optional always-on-top mode, and automatic user `.desktop` entry installation.
-- **Automation** — Unix-socket NDJSON IPC, optional `yaamp`-compatible `127.0.0.1` HTTP API, and a full CLI (`rump`).
+- **Automation** — Unix-socket NDJSON IPC, optional `yaamp`-compatible `127.0.0.1` HTTP API, a full CLI (`rump`), and a stdio MCP server (`rump-mcp`) with world-chart import into Yandex Music.
 - **Headless-friendly** — `rump-core` and `rump-cli` have no GUI or display dependency; audio backends (ALSA on Linux, WinMM on Windows, CoreAudio on macOS) fall back to a realtime-paced Null output when unavailable.
 
 ### Architecture
@@ -35,7 +35,7 @@ src/
   crates/
     rump-core/   # headless engine: decode, audio, equalizer, queue, providers, cache,
                  # FFT tap, MPRIS, IPC, optional HTTP API
-    rump-cli/    # `rumpd` daemon + `rump` command-line client (no GUI)
+    rump-cli/    # `rumpd` daemon, `rump` CLI client, and `rump-mcp` MCP stdio server (no GUI)
     rump-ui/     # compact eframe/egui frontend: controls, playlist, visualizer, EQ, lyrics
   docs/
     screenshot.png
@@ -179,6 +179,39 @@ rump auth set                   # reads token or redirect URL from stdin
 rump auth status | rump auth clear
 ```
 
+### MCP server (`rump-mcp`)
+
+`rump-mcp` is a stdio Model Context Protocol server (newline-delimited JSON-RPC 2.0) that lets AI agent harnesses (Claude Code, Codex, Qoder, etc.) control a running `rumpd` through the existing IPC socket. It has no GUI dependencies and shares the same dispatcher as the CLI and HTTP API. MCP access is opt-in: enable **Settings → MCP → Enable MCP** (or `"mcp": {"enabled": true}` in `settings.json`); while disabled, `rump-mcp` tool calls return an error until the setting is turned on.
+
+```sh
+rump-mcp                             # default socket or $RUMP_SOCKET
+rump-mcp --socket /tmp/rump.sock
+```
+
+Example MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "rump": {
+      "command": "rump-mcp",
+      "env": { "RUMP_SOCKET": "/run/user/1000/rump/rumpd.sock" }
+    }
+  }
+}
+```
+
+Playback tools: `get_status`, `get_queue`, `get_history`, `search`, `play_query` (searches Yandex Music — or local files when Yandex is not configured — and plays the top matches for requests such as "play some christmas music"), `play`, `pause`, `toggle`, `stop`, `next`, `previous`, `seek`, `set_volume`, `set_repeat`, `set_shuffle`, `play_queue_index`, `remove_queue_index`, `like_current`, `dislike_current`, and `yandex_chart` (native Yandex chart `world` or `russia`).
+
+World chart tools:
+
+- `list_chart_sources` — supported external chart providers, regions, and limits.
+- `get_chart` — fetch a chart song list without touching the queue. Sources: `apple` (official Apple Music Top Songs RSS for a two-letter storefront code such as `us`, `gb`, `de`, `ru`, `jp`; default `us`) and `deezer` (public global top tracks). `limit` is 1–100 (default 25). Spotify has no public charts API (charts.spotify.com is client-rendered and needs authenticated internal endpoints), so Apple Music and Deezer are used instead.
+- `import_chart` — fetch a chart, resolve every song in the Yandex Music catalog, and add the chart to the queue. `mode` is `append` (default), `load` (replace the queue without playing), or `play` (replace and start playback). Songs that cannot be found in Yandex Music stay in the queue as disabled placeholders in chart order and are skipped during playback. Returns `matched` tracks and `unresolved` songs; matching is conservative, deduplicated, and runs up to 4 searches concurrently, so a few unmatchable entries never fail the whole import.
+- `queue_song_list` — resolve an arbitrary song list (for example one copied from a Spotify chart) in Yandex Music and apply it with the same `mode` values; unmatched songs are kept as disabled placeholders. `songs` accepts objects `{"title": "...", "artist": "..."}` or strings `"Artist - Title"`.
+
+Matching normalizes case, Latin accents, and Cyrillic `ё`, strips bracketed suffixes, ignores noise tokens such as `Remastered` or `feat`, and rejects candidates with a clearly different title or artist. Importing charts requires Yandex Music authentication.
+
 ### IPC protocol
 
 Socket: `$XDG_RUNTIME_DIR/rump/rumpd.sock` (falls back to `/tmp/rump-<uid>/rumpd.sock`); override with `--socket` / `RUMP_SOCKET`. The socket is created with mode `0600`.
@@ -196,7 +229,7 @@ Response:
 {"id": 1, "ok": false, "error": "..."}
 ```
 
-Supported actions include: `ping`, `state`/`status`, `queue`, `history`, `clear_history`, `viz`, `play`, `play_paths`, `pause`, `toggle`/`playpause`, `stop`, `next`, `prev`/`previous`, `seek`, `volume`, `repeat`, `equalizer`/`eq`, `play_tracks`, `queue_play`, `queue_remove`, `queue_append`/`append_tracks`, `search`, `liked`/`myloved`, `mywave`, `wave`, `radio`/`station`, `artist`/`setArtist`, `album`/`setAlbum`, `artist_albums`, `album_tracks`, `playlist`/`setPlaylist`, `playlists`, `playlist_add_track`/`add_to_playlist`, `playlist_create`/`create_playlist`, `artists`, `albums`, `stations`, `like`/`setLike`, `dislike`/`setDislike`, `lyrics`, `auth_set`, `auth_clear`, `auth_status`, `auth_login_start`/`auth_login`, `auth_login_status`, `auth_login_cancel`, and `subscribe`.
+Supported actions include: `ping`, `state`/`status`, `queue`, `history`, `clear_history`, `viz`, `play`, `play_paths`, `pause`, `toggle`/`playpause`, `stop`, `next`, `prev`/`previous`, `seek`, `volume`, `repeat`, `equalizer`/`eq`, `play_tracks`, `queue_play`, `queue_remove`, `queue_append`/`append_tracks`, `search`, `liked`/`myloved`, `mywave`, `wave`, `radio`/`station`, `artist`/`setArtist`, `album`/`setAlbum`, `artist_albums`, `album_tracks`, `playlist`/`setPlaylist`, `playlists`, `playlist_add_track`/`add_to_playlist`, `playlist_create`/`create_playlist`, `artists`, `albums`, `stations`, `like`/`setLike`, `dislike`/`setDislike`, `lyrics`, `auth_set`, `auth_clear`, `auth_status`, `auth_login_start`/`auth_login`, `auth_login_status`, `auth_login_cancel`, `mcp_enabled`/`mcp_status`, `play_query`, `chart_sources`, `chart_fetch`, `chart_import`, `queue_song_list`, and `subscribe`.
 
 `subscribe` returns an `ok` response and then streams events on the same connection: initial `state`, `queue`, `history`, and `viz` snapshots, followed by updates (`state`, `queue`, `history`, `viz` at roughly 25 Hz) and `message` notifications. Unknown actions return an error response, never crash the daemon.
 
@@ -210,7 +243,7 @@ Responses use the `yaamp` envelope `{"success": bool, "message"?: string, "error
 
 ### Configuration and data
 
-- `$XDG_CONFIG_HOME/rump/settings.json` — volume, `music_dirs`, `audio_device`, `http.{enabled,port}`, `hotkeys.*`, `equalizer.{enabled,preamp_db,bands}`
+- `$XDG_CONFIG_HOME/rump/settings.json` — volume, `music_dirs`, `audio_device`, `http.{enabled,port}`, `mcp.enabled`, `hotkeys.*`, `equalizer.{enabled,preamp_db,bands}`
 - `$XDG_CONFIG_HOME/rump/ui-state.json` — window size, widget visibility, last selected playlist, recent waves, lyrics toggle
 - `$XDG_CONFIG_HOME/rump/history.json` — play history
 - `$XDG_CONFIG_HOME/rump/token` — Yandex Music token (`0600`)
@@ -254,7 +287,7 @@ Build all release assets (Linux `.deb`, `.rpm`, `.tar.gz`, `.AppImage`; Windows 
 
 `build-all.sh` builds Linux and Windows assets on Linux; on macOS it runs the macOS builder.
 
-Individual builders: `./packaging/linux/build-linux.sh`, `./packaging/windows/build-windows.sh`, and `./packaging/macos/build-macos.sh` (set `SKIP_BUILD=1` to reuse existing release binaries, or `DIST_DIR` to change the output directory). The macOS builder must run on macOS (it uses `lipo`, `sips`, `iconutil`, `codesign`, `hdiutil`); it defaults to the host architecture and produces `Rump-<version>-macos-<arch>.{zip,dmg}`, or a universal build when `MACOS_TARGETS="aarch64-apple-darwin x86_64-apple-darwin"`. It ad-hoc signs the bundle unless `CODESIGN_IDENTITY` is set, and bundles `rump-ui`, `rumpd`, and `rump` inside `Rump.app/Contents/MacOS`. Artifacts are written to `dist/`. Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds the same assets on Ubuntu (Linux, Windows) and macOS runners and attaches them to a GitHub Release.
+Individual builders: `./packaging/linux/build-linux.sh`, `./packaging/windows/build-windows.sh`, and `./packaging/macos/build-macos.sh` (set `SKIP_BUILD=1` to reuse existing release binaries, or `DIST_DIR` to change the output directory). The macOS builder must run on macOS (it uses `lipo`, `sips`, `iconutil`, `codesign`, `hdiutil`); it defaults to the host architecture and produces `Rump-<version>-macos-<arch>.{zip,dmg}`, or a universal build when `MACOS_TARGETS="aarch64-apple-darwin x86_64-apple-darwin"`. It ad-hoc signs the bundle unless `CODESIGN_IDENTITY` is set, and bundles `rump-ui`, `rumpd`, `rump`, and `rump-mcp` inside `Rump.app/Contents/MacOS`. Artifacts are written to `dist/`. Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds the same assets on Ubuntu (Linux, Windows) and macOS runners and attaches them to a GitHub Release.
 
 ### Linux notes and limitations
 
@@ -289,7 +322,7 @@ Rump — это headless-first аудиоплеер на Rust для насто�
 - **10-полосный эквалайзер** — графический эквалайзер в стиле Winamp: предусилитель, полосы 60 Гц–16 кГц с диапазоном ±12 дБ, пресеты (Flat, Rock, Pop, Jazz, Classical, Dance, Bass, Treble), bypass/сброс; обработка выполняется в ядре и сохраняется в `settings.json`.
 - **Минималистичный интерфейс** — одно компактное окно со скрываемыми виджетами Controls, Playlist, Visualizer и Equalizer; размер окна и видимость виджетов сохраняются между запусками.
 - **Интеграция с рабочим столом** — трей StatusNotifierItem, сервис MPRIS D-Bus, горячие клавиши внутри окна, настраиваемые глобальные X11-хоткеи, режим «поверх всех окон» и автоматическая установка пользовательского `.desktop`-файла.
-- **Автоматизация** — IPC через Unix-сокет в формате NDJSON, опциональный HTTP API на `127.0.0.1`, совместимый с `yaamp`, и полноценный CLI (`rump`).
+- **Автоматизация** — IPC через Unix-сокет в формате NDJSON, опциональный HTTP API на `127.0.0.1`, совместимый с `yaamp`, полноценный CLI (`rump`) и stdio MCP-сервер (`rump-mcp`) с импортом мировых чартов в Yandex Music.
 - **Работа без дисплея** — `rump-core` и `rump-cli` не зависят от GUI; аудиобэкенды (ALSA в Linux, WinMM в Windows, CoreAudio в macOS) при недоступности переключаются на Null-выход с реальным темпом воспроизведения.
 
 ### Архитектура
@@ -300,7 +333,7 @@ src/
   crates/
     rump-core/   # headless-ядро: декодер, аудио, эквалайзер, очередь, провайдеры, кеш,
                  # FFT-анализ, MPRIS, IPC, опциональный HTTP API
-    rump-cli/    # демон `rumpd` + CLI-клиент `rump` (без GUI)
+    rump-cli/    # демон `rumpd`, CLI-клиент `rump` и stdio MCP-сервер `rump-mcp` (без GUI)
     rump-ui/     # компактный фронтенд eframe/egui: управление, плейлист, визуализация, EQ, тексты
   docs/
     screenshot.png
@@ -444,6 +477,39 @@ rump auth set                   # читает токен или редирек�
 rump auth status | rump auth clear
 ```
 
+### MCP-сервер (`rump-mcp`)
+
+`rump-mcp` — stdio-сервер Model Context Protocol (JSON-RPC 2.0, по одному сообщению на строку), позволяющий ИИ-агентам (Claude Code, Codex, Qoder и другим) управлять запущенным `rumpd` через существующий IPC-сокет. Он не зависит от GUI и использует тот же диспетчер команд, что CLI и HTTP API. Доступ по MCP включается явно: **Настройки → MCP → Включить MCP** (или `"mcp": {"enabled": true}` в `settings.json`); пока он выключен, вызовы инструментов `rump-mcp` возвращают ошибку.
+
+```sh
+rump-mcp                             # сокет по умолчанию или $RUMP_SOCKET
+rump-mcp --socket /tmp/rump.sock
+```
+
+Пример конфигурации MCP-клиента:
+
+```json
+{
+  "mcpServers": {
+    "rump": {
+      "command": "rump-mcp",
+      "env": { "RUMP_SOCKET": "/run/user/1000/rump/rumpd.sock" }
+    }
+  }
+}
+```
+
+Инструменты управления воспроизведением: `get_status`, `get_queue`, `get_history`, `search`, `play_query` (ищет в Yandex Music — или в локальных файлах, если Yandex не настроен — и запускает лучшие совпадения по запросу вроде «включи рождественскую музыку»), `play`, `pause`, `toggle`, `stop`, `next`, `previous`, `seek`, `set_volume`, `set_repeat`, `set_shuffle`, `play_queue_index`, `remove_queue_index`, `like_current`, `dislike_current` и `yandex_chart` (нативный чарт Yandex `world` или `russia`).
+
+Инструменты мировых чартов:
+
+- `list_chart_sources` — доступные внешние источники чартов, регионы и лимиты.
+- `get_chart` — получить список песен чарта, не изменяя очередь. Источники: `apple` (официальный RSS Apple Music Top Songs для двухбуквенного кода страны: `us`, `gb`, `de`, `ru`, `jp`; по умолчанию `us`) и `deezer` (публичный глобальный топ). `limit` — от 1 до 100 (по умолчанию 25). У Spotify нет публичного API чартов (charts.spotify.com рендерится на клиенте и требует внутренних эндпоинтов с авторизацией), поэтому используются Apple Music и Deezer.
+- `import_chart` — получить чарт, найти каждую песню в каталоге Yandex Music и добавить чарт в очередь. `mode`: `append` (по умолчанию), `load` (заменить очередь без запуска) или `play` (заменить очередь и запустить). Не найденные в Yandex Music песни остаются в очереди как отключённые заглушки в порядке чарта и пропускаются при воспроизведении. Возвращает `matched` и `unresolved`; сопоставление консервативное, с дедупликацией и до 4 параллельных поисков, поэтому отдельные ненайденные песни не срывают весь импорт.
+- `queue_song_list` — найти произвольный список песен (например, скопированный из чарта Spotify) в Yandex Music и применить его с теми же значениями `mode`; ненайденные песни сохраняются как отключённые заглушки. `songs` принимает объекты `{"title": "...", "artist": "..."}` или строки `"Исполнитель - Название"`.
+
+Сопоставление нормализует регистр, латинские акценты и `ё`, убирает текст в скобках, игнорирует шумовые слова вроде `Remastered` и `feat` и отклоняет кандидатов с явно другим названием или исполнителем. Для импорта чартов нужна авторизация в Yandex Music.
+
 ### Протокол IPC
 
 Сокет: `$XDG_RUNTIME_DIR/rump/rumpd.sock` (или `/tmp/rump-<uid>/rumpd.sock`, если переменная не задана); переопределяется через `--socket` / `RUMP_SOCKET`. Сокет создаётся с правами `0600`.
@@ -461,7 +527,7 @@ rump auth status | rump auth clear
 {"id": 1, "ok": false, "error": "..."}
 ```
 
-Поддерживаемые действия: `ping`, `state`/`status`, `queue`, `history`, `clear_history`, `viz`, `play`, `play_paths`, `pause`, `toggle`/`playpause`, `stop`, `next`, `prev`/`previous`, `seek`, `volume`, `repeat`, `equalizer`/`eq`, `play_tracks`, `queue_play`, `queue_remove`, `queue_append`/`append_tracks`, `search`, `liked`/`myloved`, `mywave`, `wave`, `radio`/`station`, `artist`/`setArtist`, `album`/`setAlbum`, `artist_albums`, `album_tracks`, `playlist`/`setPlaylist`, `playlists`, `playlist_add_track`/`add_to_playlist`, `playlist_create`/`create_playlist`, `artists`, `albums`, `stations`, `like`/`setLike`, `dislike`/`setDislike`, `lyrics`, `auth_set`, `auth_clear`, `auth_status`, `auth_login_start`/`auth_login`, `auth_login_status`, `auth_login_cancel` и `subscribe`.
+Поддерживаемые действия: `ping`, `state`/`status`, `queue`, `history`, `clear_history`, `viz`, `play`, `play_paths`, `pause`, `toggle`/`playpause`, `stop`, `next`, `prev`/`previous`, `seek`, `volume`, `repeat`, `equalizer`/`eq`, `play_tracks`, `queue_play`, `queue_remove`, `queue_append`/`append_tracks`, `search`, `liked`/`myloved`, `mywave`, `wave`, `radio`/`station`, `artist`/`setArtist`, `album`/`setAlbum`, `artist_albums`, `album_tracks`, `playlist`/`setPlaylist`, `playlists`, `playlist_add_track`/`add_to_playlist`, `playlist_create`/`create_playlist`, `artists`, `albums`, `stations`, `like`/`setLike`, `dislike`/`setDislike`, `lyrics`, `auth_set`, `auth_clear`, `auth_status`, `auth_login_start`/`auth_login`, `auth_login_status`, `auth_login_cancel`, `mcp_enabled`/`mcp_status`, `play_query`, `chart_sources`, `chart_fetch`, `chart_import`, `queue_song_list` и `subscribe`.
 
 `subscribe` возвращает ответ `ok`, после чего передаёт события по тому же соединению: начальные снимки `state`, `queue`, `history`, `viz`, затем обновления (`state`, `queue`, `history`, `viz` примерно с частотой 25 Гц) и уведомления `message`. Неизвестное действие возвращает ошибку и не приводит к падению демона.
 
@@ -475,7 +541,7 @@ rump auth status | rump auth clear
 
 ### Конфигурация и данные
 
-- `$XDG_CONFIG_HOME/rump/settings.json` — громкость, `music_dirs`, `audio_device`, `http.{enabled,port}`, `hotkeys.*`, `equalizer.{enabled,preamp_db,bands}`
+- `$XDG_CONFIG_HOME/rump/settings.json` — громкость, `music_dirs`, `audio_device`, `http.{enabled,port}`, `mcp.enabled`, `hotkeys.*`, `equalizer.{enabled,preamp_db,bands}`
 - `$XDG_CONFIG_HOME/rump/ui-state.json` — размер окна, видимость виджетов, выбранный плейлист, недавние волны, показ текстов
 - `$XDG_CONFIG_HOME/rump/history.json` — история воспроизведения
 - `$XDG_CONFIG_HOME/rump/token` — токен Yandex Music (`0600`)

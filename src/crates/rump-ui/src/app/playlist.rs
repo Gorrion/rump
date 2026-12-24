@@ -1,6 +1,6 @@
 use super::dialogs::song_row_interaction;
 use super::search::track_matches_service;
-use super::text::{fit_song_row_text, is_current_track, song_tooltip};
+use super::text::{artist_line, fit_song_row_text, is_current_track, song_tooltip};
 use super::widgets::{
     paint_bold_button_text, paint_current_selected_fill, queue_follow_scroll_offset,
     show_current_row_list,
@@ -9,6 +9,7 @@ use super::*;
 
 impl RumpApp {
     pub(super) fn playlist_ui(&mut self, ui: &mut egui::Ui) {
+        let language = self.language();
         ui.style_mut()
             .text_styles
             .insert(egui::TextStyle::Body, egui::FontId::proportional(11.0));
@@ -17,16 +18,24 @@ impl RumpApp {
         let width = ui.available_width();
         let show_grip = self.show_viz;
         let grip_height = if show_grip { 8.0 } else { 0.0 };
+        let available = ui.available_height();
+        let effective_viz = Self::fitted_viz_height(
+            available,
+            self.viz_content_height(),
+            show_grip,
+            self.show_eq,
+        );
+        self.layout_viz_height = effective_viz;
         let mut reserved = if show_grip {
             let viz_chrome = VIZ_FRAME_ESTIMATE - VIZ_HEIGHT;
-            PLAYLIST_GAP + self.viz_content_height() + viz_chrome
+            PLAYLIST_GAP + effective_viz + viz_chrome
         } else {
             0.0
         };
         if self.show_eq {
             reserved += PLAYLIST_GAP + EQ_FRAME_ESTIMATE;
         }
-        let height = (ui.available_height() - reserved).max(MIN_PLAYLIST_HEIGHT);
+        let height = (available - reserved).max(MIN_PLAYLIST_HEIGHT);
         ui.allocate_ui_with_layout(
             egui::vec2(width, height),
             egui::Layout::top_down(egui::Align::Min),
@@ -45,9 +54,12 @@ impl RumpApp {
                             .filter(|track| track_matches_service(track, service))
                             .count();
                         let tabs = [
-                            (Tab::Queue, format!("Queue ({queue_len})")),
-                            (Tab::Search, "Search".to_string()),
-                            (Tab::History, "History".to_string()),
+                            (
+                                Tab::Queue,
+                                tr_fmt(language, "Queue ({})", &[&queue_len.to_string()]),
+                            ),
+                            (Tab::Search, tr(language, "Search").to_string()),
+                            (Tab::History, tr(language, "History").to_string()),
                         ];
                         for (tab, label) in tabs {
                             if ui
@@ -60,6 +72,7 @@ impl RumpApp {
                             {
                                 self.tab = tab;
                                 self.pending_album_select = None;
+                                self.pending_playlist_pick = None;
                                 self.selection.clear();
                             }
                         }
@@ -93,16 +106,37 @@ impl RumpApp {
         );
     }
 
+    pub(super) fn fitted_viz_height(
+        available_height: f32,
+        desired_viz: f32,
+        show_viz: bool,
+        show_eq: bool,
+    ) -> f32 {
+        if !show_viz {
+            return 0.0;
+        }
+        let mut fixed_reserved = PLAYLIST_GAP + (VIZ_FRAME_ESTIMATE - VIZ_HEIGHT);
+        if show_eq {
+            fixed_reserved += PLAYLIST_GAP + EQ_FRAME_ESTIMATE;
+        }
+        let max_viz = (available_height - fixed_reserved - MIN_PLAYLIST_HEIGHT).max(MIN_VIZ_HEIGHT);
+        desired_viz.min(max_viz)
+    }
+
     pub(super) fn playlist_resize_grip_ui(&mut self, ui: &mut egui::Ui, height: f32) {
         let width = ui.available_width();
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
         let response = response.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+        let resized = response.double_clicked() || response.drag_stopped();
         if response.double_clicked() {
             self.viz_height = VIZ_HEIGHT;
         } else if response.dragged() {
             let delta = ui.input(|input| input.pointer.delta().y);
             self.viz_height = (self.viz_height - delta).clamp(MIN_VIZ_HEIGHT, MAX_VIZ_HEIGHT);
+        }
+        if resized {
+            self.persist_viz_height();
         }
         let color = if response.hovered() || response.dragged() {
             MUTED_COLOR
@@ -122,6 +156,7 @@ impl RumpApp {
     }
 
     pub(super) fn queue_tab(&mut self, ui: &mut egui::Ui) {
+        let language = self.language();
         let service = self.service;
         if service == Service::Yandex {
             let configured = self.snapshot.yandex_configured;
@@ -139,7 +174,7 @@ impl RumpApp {
                 self.queue_follow_track = None;
                 self.queue_scroll_target = None;
                 ui.label(
-                    egui::RichText::new("Queue is empty for this service.")
+                    egui::RichText::new(tr(language, "Queue is empty for this service."))
                         .weak()
                         .size(10.5),
                 );
@@ -177,7 +212,8 @@ impl RumpApp {
                         return;
                     };
                     let is_current = is_current_pos;
-                    let is_selected = selection.is_selected(&scope, pos);
+                    let available = track.is_playable();
+                    let is_selected = available && selection.is_selected(&scope, pos);
                     let font_size = if is_current {
                         CURRENT_ROW_FONT_SIZE
                     } else {
@@ -194,7 +230,7 @@ impl RumpApp {
                             let text = fit_song_row_text(
                                 ui,
                                 &format!("{}. ", index + 1),
-                                &track.artist_line(),
+                                &artist_line(track, language),
                                 &track.title,
                                 &font,
                                 (width - 10.0).max(40.0),
@@ -207,6 +243,10 @@ impl RumpApp {
                                 egui::RichText::new(&text)
                                     .size(font_size)
                                     .color(ROW_SELECTED_TEXT)
+                            } else if !available {
+                                egui::RichText::new(&text)
+                                    .size(font_size)
+                                    .color(MUTED_COLOR)
                             } else {
                                 egui::RichText::new(&text).size(font_size)
                             };
@@ -220,7 +260,13 @@ impl RumpApp {
                             if is_selected && !is_current {
                                 row_button = row_button.fill(ROW_SELECTION_FILL);
                             }
-                            let row = ui.add(row_button).on_hover_text(song_tooltip(track));
+                            let row = if available {
+                                ui.add(row_button)
+                                    .on_hover_text(song_tooltip(track, language))
+                            } else {
+                                ui.add_enabled(false, row_button)
+                                    .on_disabled_hover_text(song_tooltip(track, language))
+                            };
                             if is_current && is_selected {
                                 paint_current_selected_fill(ui, &row);
                             }
@@ -233,15 +279,17 @@ impl RumpApp {
                                     font_size,
                                 );
                             }
-                            if song_row_interaction(ui, &row, selection, &scope, pos, |p| {
-                                entries.get(p).map(|(_, track)| (*track).clone())
-                            }) {
+                            if available
+                                && song_row_interaction(ui, &row, selection, &scope, pos, |p| {
+                                    entries.get(p).map(|(_, track)| (*track).clone())
+                                })
+                            {
                                 send_cmd(&tx, "queue_play", json!({ "index": index }));
                             }
                             if ui
                                 .add(
                                     IconButton::new(Icon::Close, egui::vec2(18.0, 18.0))
-                                        .tooltip("Remove from queue"),
+                                        .tooltip(tr(language, "Remove from queue")),
                                 )
                                 .clicked()
                             {
@@ -269,6 +317,7 @@ impl RumpApp {
     }
 
     pub(super) fn history_tab(&mut self, ui: &mut egui::Ui) {
+        let language = self.language();
         let service = self.service;
         let current_track = self.snapshot.track.as_ref();
         {
@@ -279,7 +328,7 @@ impl RumpApp {
                 .collect();
             if entries.is_empty() {
                 ui.label(
-                    egui::RichText::new("No play history for this service.")
+                    egui::RichText::new(tr(language, "No play history for this service."))
                         .weak()
                         .size(10.5),
                 );
@@ -323,7 +372,7 @@ impl RumpApp {
                             let label = fit_song_row_text(
                                 ui,
                                 "",
-                                &entry.track.artist_line(),
+                                &artist_line(&entry.track, language),
                                 &entry.track.title,
                                 &font,
                                 (ui.available_width() - 10.0).max(40.0),
@@ -347,7 +396,9 @@ impl RumpApp {
                             if is_selected && !is_current {
                                 row_button = row_button.fill(ROW_SELECTION_FILL);
                             }
-                            let row = ui.add(row_button).on_hover_text(song_tooltip(&entry.track));
+                            let row = ui
+                                .add(row_button)
+                                .on_hover_text(song_tooltip(&entry.track, language));
                             if is_current && is_selected {
                                 paint_current_selected_fill(ui, &row);
                             }

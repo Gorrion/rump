@@ -3,7 +3,7 @@ Unicode true
 !include "x64.nsh"
 
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.4.0"
+  !define PRODUCT_VERSION "0.5.0"
 !endif
 !ifndef SOURCE_DIR
   !error "SOURCE_DIR must be defined"
@@ -45,6 +45,7 @@ Section "Rump" SecMain
   File "${SOURCE_DIR}/rump-ui.exe"
   File "${SOURCE_DIR}/rumpd.exe"
   File "${SOURCE_DIR}/rump.exe"
+  File "${SOURCE_DIR}/rump-mcp.exe"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   WriteRegStr HKLM "Software\Rump" "InstallDir" "$INSTDIR"
@@ -69,6 +70,7 @@ Section "Uninstall"
   Delete "$INSTDIR\rump-ui.exe"
   Delete "$INSTDIR\rumpd.exe"
   Delete "$INSTDIR\rump.exe"
+  Delete "$INSTDIR\rump-mcp.exe"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\Rump\Rump.lnk"

@@ -5,6 +5,7 @@
 
 pub mod audio;
 pub mod cache;
+pub mod charts;
 pub mod commands;
 pub mod dislikes;
 pub mod engine;
@@ -24,6 +25,10 @@ pub mod settings;
 pub mod util;
 
 pub use crate::audio::{AudioConfig, Progress, VizTap};
+pub use crate::charts::{
+    Chart, ChartEntry, ChartImportOutcome, ChartMatch, ChartSourceInfo, DEFAULT_CHART_LIMIT,
+    MAX_CHART_LIMIT,
+};
 pub use crate::commands::{dispatch, snapshot_json};
 pub use crate::dislikes::DislikedTracks;
 pub use crate::engine::{Engine, EngineOptions};
@@ -36,6 +41,7 @@ pub use crate::model::{
     EQUALIZER_GAIN_MIN_DB, EqualizerSettings, HistoryEntry, Message, MessageLevel, PlaybackStatus,
     PlayerSnapshot, PlaylistSummary, QueueSnapshot, RepeatMode, SearchResponse, SearchResult,
     SearchResultKind, Station, Track, TrackSource, VIZ_BANDS, VIZ_WAVEFORM_POINTS, VizFrame,
+    WaveSummary,
 };
 pub use crate::paths::Paths;
 pub use crate::protocol::{Request, Response, ServerMessage};
@@ -44,4 +50,4 @@ pub use crate::providers::{
     YANDEX_OAUTH_AUTHORIZE_URL, YandexProvider, normalize_token_input,
 };
 pub use crate::queue::Queue;
-pub use crate::settings::{HotkeysSettings, HttpSettings, Settings};
+pub use crate::settings::{HotkeysSettings, HttpSettings, McpSettings, Settings};

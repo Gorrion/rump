@@ -61,6 +61,14 @@ float band_at(int index) {
     return clamp(u_bands[idx], 0.0, 1.0);
 }
 
+float band_u(float t01) {
+    if (u_bands_len <= 0) {
+        return 0.0;
+    }
+    int idx = int(clamp(t01, 0.0, 1.0) * float(u_bands_len - 1) + 0.5);
+    return clamp(u_bands[clamp(idx, 0, u_bands_len - 1)], 0.0, 1.0);
+}
+
 vec3 palette_sample(float phase) {
     float p = phase - float(int(phase));
     if (p < 0.0) {
@@ -142,33 +150,36 @@ void main() {
 
     if (u_preset == 0) {
         float decay = exp(-u_dt * 1.15);
-        float zoom = exp(-u_dt * (0.20 + u_bass * 0.55));
-        float angle = u_dt * (0.32 + u_mid * 0.85);
+        float zoom = exp(-u_dt * (0.03 + u_bass * 0.55 + u_beat * 0.55));
+        float angle = u_dt * (0.03 + u_mid * 0.9 + u_beat * 0.35);
         float sin_a = sin(angle);
         float cos_a = cos(angle);
-        float warp = 0.07 + u_bass * 0.10;
-        float boost = 0.5 + u_level * 1.5 + u_beat * 0.9;
+        float warp = 0.03 + u_bass * 0.10 + u_beat * 0.06;
+        float boost = u_level * 2.2 + u_beat * 0.9;
+        float x01 = gl_FragCoord.x / u_res.x;
+        float band = band_u(x01);
+        float wave = wave_at(x01);
         float rx = px * cos_a + py * sin_a;
         float ry = -px * sin_a + py * cos_a;
-        float sx = rx * zoom + sin(ry * 3.1 + t * 0.9) * warp;
-        float sy = ry * zoom + sin(rx * 2.7 - t * 0.7) * warp;
+        float sx = rx * zoom + sin(ry * 3.1 + t * 0.9 + band * 2.4 + wave * 1.6) * (warp + band * 0.10);
+        float sy = ry * zoom + sin(rx * 2.7 - t * 0.7 + band * 1.6) * warp;
         vec3 prev = sample_prev(vec2(sx, sy));
 
         float r = sqrt(px * px + py * py);
-        float field = (sin(px * 2.15 + t * 0.75)
+        float field = clamp((sin(px * 2.15 + t * 0.75)
             + sin(py * 1.95 - t * 0.62)
             + sin((px + py) * 1.55 + t * 0.48)
-            + sin(r * 2.7 - t * 1.5 + u_bass * 2.2)) * 0.25 + 0.5;
+            + sin(r * 2.7 - t * 1.5 + u_bass * 2.2 + band * 3.0)) * 0.25 + 0.5 + (band - 0.35) * 0.30, 0.0, 1.0);
         float blobs = smoothstep_f(0.5, 0.86, field);
-        float center = exp(-r * r * 1.6) * (0.22 + u_bass * 0.9 + u_beat * 0.85);
-        float intensity = (blobs * 0.58 + center) * boost * 0.17;
-        vec3 emit = palette_sample(field * 0.62 + t * 0.045 + u_bass * 0.12);
+        float center = exp(-r * r * 1.6) * (0.05 + u_bass * 0.9 + u_beat * 0.85);
+        float intensity = (blobs * (0.25 + band * 0.9 + u_level * 0.35) + center) * boost * 0.17;
+        vec3 emit = palette_sample(field * 0.62 + t * 0.045 + u_bass * 0.12 + band * 0.22 + abs(wave) * 0.15);
         color = shade(prev, emit, intensity, decay);
     } else if (u_preset == 1) {
         float decay = exp(-u_dt * 7.0);
-        float zoom = exp(-u_dt * (0.15 + u_bass * 0.35));
-        float spin = u_dt * (0.4 + u_treble * 1.1);
-        float boost = 0.5 + u_level * 1.5 + u_beat;
+        float zoom = exp(-u_dt * (0.03 + u_bass * 0.45 + u_beat * 0.7));
+        float spin = u_dt * (0.05 + u_treble * 1.4 + u_beat * 0.9);
+        float boost = u_level * 2.2 + u_beat;
         float r2 = px * px + py * py;
         float r = sqrt(r2);
         float a = atan(py, px);
@@ -179,24 +190,27 @@ void main() {
         float sy = (-px * sin_t + py * cos_t) * zoom;
         vec3 prev = sample_prev(vec2(sx, sy));
 
+        float ring_band = band_u(min(r * 0.55, 1.0));
+        float wave = abs(wave_at(clamp(a / TAU_F + 0.5, 0.0, 1.0)));
         float spoke_gate = smoothstep_f(0.04, 0.2, r);
         float spiral = a * 3.0 * spoke_gate;
-        float ring_base = max(0.0, sin(r * 11.0 + spiral - t * 4.5 + u_bass * 2.0) * 0.5 + 0.5);
+        float ring_base = max(0.0, sin(r * 11.0 + spiral - t * 4.5 + u_bass * 2.0 + ring_band * 4.0) * 0.5 + 0.5);
         float ring = pow(ring_base, 8.0);
-        float spoke_base = max(0.0, sin(a * 6.0 + r * 2.5 + t * 1.2) * 0.5 + 0.5);
+        float spoke_base = max(0.0, sin(a * 6.0 + r * 2.5 + t * 1.2 + wave * 2.5) * 0.5 + 0.5);
         float spokes = pow(spoke_base, 2.0) * spoke_gate;
-        float center = exp(-r2 * 6.0) * (u_beat * 1.2 + u_bass * 0.5);
+        float center = exp(-r2 * 6.0) * (0.05 + u_beat * 1.2 + u_bass * 0.5);
         float depth = 1.0 / (1.0 + r2 * 0.2);
-        float intensity = (ring * (0.55 + spokes * 0.45) + center) * boost * 0.3 * depth;
-        vec3 emit = palette_sample(r * 0.42 - t * 0.09 + a * 0.16 + u_bass * 0.18);
+        float intensity = (ring * (0.25 + ring_band * 1.0) * (0.55 + spokes * 0.45)
+            + spokes * (wave * 0.55 + ring_band * 0.3) + center) * boost * 0.3 * depth;
+        vec3 emit = palette_sample(r * 0.42 - t * 0.09 + a * 0.16 + u_bass * 0.18 + ring_band * 0.25);
         color = shade(prev, emit, intensity, decay);
     } else if (u_preset == 2) {
         float half_angle = TAU_F / 12.0;
         float period = half_angle * 2.0;
         float decay = exp(-u_dt * 1.0);
-        float zoom = exp(-u_dt * (0.16 + u_bass * 0.5));
+        float zoom = exp(-u_dt * (0.03 + u_bass * 0.5 + u_beat * 0.6));
         float spin = t * 0.25;
-        float boost = 0.5 + u_level * 1.5 + u_beat;
+        float boost = u_level * 2.2 + u_beat;
         float r = sqrt(px * px + py * py);
         float a = atan(py, px);
         float folded = a - float(int(a / period)) * period;
@@ -213,12 +227,13 @@ void main() {
 
         float t01 = clamp(folded / half_angle, 0.0, 1.0);
         float wave = abs(wave_at(t01));
-        float rays_base = max(0.0, sin(folded * 14.0 + t * 1.2) * 0.5 + 0.5);
+        float band = band_u(t01);
+        float rays_base = max(0.0, sin(folded * 14.0 + t * 1.2 + band * 2.5) * 0.5 + 0.5);
         float rays = pow(rays_base, 2.0);
-        float rings_base = max(0.0, sin(r * 4.2 - t * 1.8) * 0.5 + 0.5);
+        float rings_base = max(0.0, sin(r * 4.2 - t * 1.8 + band * 2.0) * 0.5 + 0.5);
         float rings = pow(rings_base, 4.0);
-        float intensity = (rings * 0.45 + rays * (0.25 + wave * 1.1)) * boost * 0.15;
-        vec3 emit = palette_sample(t01 * 0.55 + r * 0.3 + t * 0.055 + u_beat * 0.08);
+        float intensity = (rings * (0.15 + band * 0.9) + rays * (0.10 + wave * 1.3 + band * 0.8)) * boost * 0.15;
+        vec3 emit = palette_sample(t01 * 0.55 + r * 0.3 + t * 0.055 + u_beat * 0.08 + band * 0.15);
         color = shade(prev, emit, intensity, decay);
     } else if (u_preset == 3) {
         int x = int(gl_FragCoord.x);
@@ -228,7 +243,7 @@ void main() {
         int bx = x / 4;
         float global_shift = (hash01(u_frame_slot, 7u) - 0.5) * 0.08;
         float decay = exp(-u_dt * 1.9);
-        float boost = 0.6 + u_beat * 0.8;
+        float boost = u_level * 1.7 + u_beat * 1.0;
         float row_jitter =
             (hash01(uint(by) * 2654435761u ^ u_row_slot, 3u) - 0.5) * 0.05;
         float noise = hash01(
@@ -246,10 +261,13 @@ void main() {
         color = shade(prev, emit, intensity, decay);
     } else if (u_preset == 4) {
         float decay = exp(-u_dt * 0.85);
-        float zoom = exp(-u_dt * (0.12 + u_bass * 0.35));
-        float boost = 0.4 + u_level * 1.0 + u_beat * 0.7;
+        float zoom = exp(-u_dt * (0.02 + u_bass * 0.4 + u_beat * 0.5));
+        float boost = u_level * 2.2 + u_beat * 0.8;
+        float x01 = gl_FragCoord.x / u_res.x;
+        float band = band_u(x01);
+        float wave = wave_at(x01);
         float step_p = 2.0 / u_res.y;
-        vec2 q = vec2(px, py) * zoom;
+        vec2 q = vec2(px, py) * zoom + vec2(wave * 0.22, band * 0.20);
         vec3 c0 = sample_prev(q);
         vec3 cx1 = sample_prev(q + vec2(step_p, 0.0));
         vec3 cx2 = sample_prev(q - vec2(step_p, 0.0));
@@ -258,133 +276,152 @@ void main() {
         vec3 blurred = (c0 * 2.0 + cx1 + cx2 + cy1 + cy2) / 6.0;
         float field = sin(q.x * 3.1 + sin(q.y * 2.3 + t * 0.4) * 1.4 + t * 0.3)
             * sin(q.y * 3.7 - sin(q.x * 2.8 - t * 0.35) * 1.2 - t * 0.22);
-        float spots = smoothstep_f(0.35, 0.85, field + u_bass * 0.35);
+        float spots = smoothstep_f(0.35, 0.85, field + u_bass * 0.35 + band * 0.55);
         float intensity = spots * boost * 0.13;
-        vec3 emit = palette_sample(field * 0.5 + t * 0.04);
+        vec3 emit = palette_sample(field * 0.5 + t * 0.04 + band * 0.25);
         color = clamp(blurred * decay + emit * intensity, 0.0, 6.0);
     } else if (u_preset == 5) {
         float decay = exp(-u_dt * 2.6);
-        float boost = 0.4 + u_level * 1.0 + u_beat * 0.6;
-        float speed = max(0.35 + 0.3 * sin(px * 2.3 + t * 0.45), 0.05) + u_bass * 0.7;
-        float sx = px + sin(py * 4.0 + t * 0.6) * 0.06
-            + sin(px * 3.6 + t * 0.7) * (0.08 + u_bass * 0.05);
+        float boost = u_level * 2.2 + u_beat * 0.7;
+        float x01 = gl_FragCoord.x / u_res.x;
+        float band = band_u(x01);
+        float wave = abs(wave_at(x01));
+        float speed = max(0.10 + 0.30 * sin(px * 2.3 + t * 0.45), 0.05)
+            + u_bass * 0.7 + band * 0.9 + u_beat * 0.5;
+        float sx = px + sin(py * 4.0 + t * 0.6 + wave * 2.0) * (0.03 + band * 0.08)
+            + sin(px * 3.6 + t * 0.7) * (0.04 + u_bass * 0.05 + band * 0.06);
         float sy = py + u_dt * speed;
         vec3 prev = sample_prev(vec2(sx, sy));
         float stream = pow(max(sin(px * 6.0 + sin(py * 2.4 + t * 0.5) * 0.9) * 0.5 + 0.5, 0.0), 4.0);
         float bead = pow(max(sin(py * 10.0 + t * 1.1 + sin(px * 3.0) * 1.2) * 0.5 + 0.5, 0.0), 12.0);
-        float wave = abs(wave_at(clamp(px / (2.0 * aspect) + 0.5, 0.0, 1.0)));
-        float intensity = (stream * 0.55 + bead * (0.6 + wave * 0.8) + wave * 0.15) * boost * 0.16;
-        vec3 emit = palette_sample(py * 0.35 + px * 0.15 + t * 0.06);
+        float intensity = (stream * (0.20 + band * 0.9) + bead * (0.25 + wave * 1.1)
+            + wave * (0.10 + band * 0.35)) * boost * 0.16;
+        vec3 emit = palette_sample(py * 0.35 + px * 0.15 + t * 0.06 + band * 0.18);
         color = clamp(prev * decay + emit * intensity, 0.0, 6.0);
     } else if (u_preset == 6) {
         float decay = exp(-u_dt * 1.35);
-        float zoom = exp(-u_dt * 0.08);
-        float boost = 0.35 + u_level * 1.0 + u_beat * 0.6;
-        float wave_x = sin(px * 2.2 + t * 0.85) * (0.05 + u_bass * 0.08);
-        float wave_y = sin(py * 3.1 - t * 0.7) * 0.04;
+        float zoom = exp(-u_dt * (0.02 + u_bass * 0.25 + u_beat * 0.4));
+        float boost = u_level * 2.2 + u_beat * 0.7;
+        float x01 = gl_FragCoord.x / u_res.x;
+        float band = band_u(x01);
+        float wave = abs(wave_at(x01));
+        float wave_x = sin(px * 2.2 + t * 0.85 + wave * 1.5)
+            * (0.02 + u_bass * 0.10 + band * 0.12 + wave * 0.10);
+        float wave_y = sin(py * 3.1 - t * 0.7 + band * 2.0) * (0.02 + band * 0.06);
         vec3 prev = sample_prev(vec2(px + wave_y, py + wave_x) * zoom);
         float field = sin(px * 1.8 + sin(py * 2.1 + t * 0.5) * 1.3 + t * 0.4) * 0.5
             + sin(py * 2.6 - t * 0.33 + px * 0.8) * 0.5;
-        float foam = smoothstep_f(0.55, 0.92, field * 0.5 + 0.5);
+        float foam = smoothstep_f(0.55, 0.92, field * 0.5 + 0.5 + band * 0.25);
         float crest = pow(max(field * 0.5 + 0.5, 0.0), 6.0);
-        float wave = abs(wave_at(clamp(px / (2.0 * aspect) + 0.5, 0.0, 1.0)));
-        float intensity = (foam * 0.7 + crest * 0.45 + wave * foam * 0.4) * boost * 0.14;
-        vec3 emit = palette_sample(field * 0.3 + py * 0.12 + t * 0.035);
+        float intensity = (foam * (0.25 + band * 0.9) + crest * (0.15 + wave * 0.8)
+            + wave * foam * 0.5) * boost * 0.14;
+        vec3 emit = palette_sample(field * 0.3 + py * 0.12 + t * 0.035 + band * 0.2);
         color = clamp(prev * decay + emit * intensity, 0.0, 6.0);
     } else if (u_preset == 7) {
         float decay = exp(-u_dt * 1.25);
-        float zoom = exp(-u_dt * (0.10 + u_bass * 0.28));
-        float boost = 0.4 + u_level * 1.0 + u_beat * 0.6;
+        float zoom = exp(-u_dt * (0.02 + u_bass * 0.3 + u_beat * 0.5));
+        float boost = u_level * 2.2 + u_beat * 0.7;
+        float x01 = gl_FragCoord.x / u_res.x;
+        float band = band_u(x01);
+        float wave = abs(wave_at(x01));
         vec2 c = vec2(sin(t * 0.5) * aspect * 0.35, cos(t * 0.37) * 0.35);
         vec2 delta = vec2(px, py) - c;
         float dist = length(delta);
-        float ripple = sin(dist * 16.0 - t * 4.5 + u_bass * 2.5) * exp(-dist * 1.2);
-        float bend = ripple * (0.035 + u_mid * 0.05) / (dist + 0.0001);
+        float ripple = sin(dist * 16.0 - t * 4.5 + u_bass * 2.5 + band * 3.0) * exp(-dist * 1.2);
+        float bend = ripple * (0.02 + u_mid * 0.05 + band * 0.08 + wave * 0.05) / (dist + 0.0001);
         vec3 prev = sample_prev(vec2(px, py) * zoom + delta * bend);
-        float rings = pow(max(sin(dist * 14.0 - t * 4.2) * 0.5 + 0.5, 0.0), 8.0) * exp(-dist * 0.9);
+        float rings = pow(max(sin(dist * 14.0 - t * 4.2 + band * 2.5) * 0.5 + 0.5, 0.0), 8.0) * exp(-dist * 0.9);
         float blob = smoothstep_f(0.45, 0.85, sin(px * 2.4 + t * 0.6) * sin(py * 2.8 - t * 0.5) * 0.5 + 0.5);
-        float wave = abs(wave_at(clamp(px / (2.0 * aspect) + 0.5, 0.0, 1.0)));
-        float intensity = (rings * (0.65 + u_bass * 0.5) + blob * 0.22 + wave * blob * 0.2) * boost * 0.16;
-        vec3 emit = palette_sample(dist * 0.28 - t * 0.05 + blob * 0.22);
+        float intensity = (rings * (0.25 + u_bass * 0.5 + band * 0.9)
+            + blob * (0.08 + wave * 0.5 + band * 0.25)) * boost * 0.16;
+        vec3 emit = palette_sample(dist * 0.28 - t * 0.05 + blob * 0.22 + band * 0.18);
         color = clamp(prev * decay + emit * intensity, 0.0, 6.0);
     } else if (u_preset == 8) {
         float decay = exp(-u_dt * 1.0);
-        float boost = 0.4 + u_level * 1.0 + u_beat * 0.6;
+        float boost = u_level * 2.2 + u_beat * 0.7;
+        float x01 = gl_FragCoord.x / u_res.x;
+        float band = band_u(x01);
+        float wave = abs(wave_at(x01));
         float r2 = px * px + py * py;
         float r = sqrt(r2) + 0.0001;
-        float twist = u_dt * (0.25 + u_mid * 0.7) * (0.35 + r * 0.65);
+        float twist = u_dt * (0.03 + u_mid * 0.7 + u_beat * 0.4) * (0.35 + r * 0.65);
         float sin_a = sin(twist);
         float cos_a = cos(twist);
         float rx = px * cos_a + py * sin_a;
         float ry = -px * sin_a + py * cos_a;
-        float lens = 1.0 / (1.0 + r2 * (0.30 + u_bass * 0.25));
-        float zoom = exp(-u_dt * (0.08 + u_bass * 0.25));
+        float lens = 1.0 / (1.0 + r2 * (0.20 + u_bass * 0.25 + u_beat * 0.2));
+        float zoom = exp(-u_dt * (0.02 + u_bass * 0.25 + u_beat * 0.4));
         float bend = zoom * (0.85 + 0.25 * lens);
-        vec3 prev = sample_prev(vec2(rx * bend, ry * bend));
+        vec3 prev = sample_prev(vec2(rx * bend + wave * 0.15, ry * bend + band * 0.12));
         float angle = atan(py, px);
-        float sweep = sin(r * 9.0 - t * 1.3 + angle * 2.0) * 0.5 + 0.5;
+        float sweep = sin(r * 9.0 - t * 1.3 + angle * 2.0 + band * 3.0) * 0.5 + 0.5;
         float rings = pow(max(sweep, 0.0), 10.0);
-        float grid = pow(clamp(sin(px * 4.0 + t * 0.4) * sin(py * 4.0 - t * 0.3), 0.0, 1.0), 4.0);
-        float intensity = (rings * 0.7 + grid * 0.5) * boost * 0.15;
-        vec3 emit = palette_sample(r * 0.3 + angle * 0.08 + t * 0.04);
+        float grid = pow(clamp(sin(px * 4.0 + t * 0.4 + band * 2.0) * sin(py * 4.0 - t * 0.3), 0.0, 1.0), 4.0);
+        float intensity = (rings * (0.2 + band * 1.1) + grid * (0.15 + wave * 0.9)) * boost * 0.15;
+        vec3 emit = palette_sample(r * 0.3 + angle * 0.08 + t * 0.04 + band * 0.2);
         color = clamp(prev * decay + emit * intensity, 0.0, 6.0);
     } else if (u_preset == 9) {
         float decay = exp(-u_dt * 2.2);
-        float boost = 0.4 + u_level * 1.0 + u_beat * 0.6;
-        float row_speed = max(0.35 + 0.55 * sin(py * 5.0 + t * 0.6 + sin(px * 1.5) * 0.8), 0.05);
-        float sx = px + u_dt * row_speed * (1.2 + u_bass * 1.3);
+        float boost = u_level * 2.2 + u_beat * 0.7;
+        float x01 = gl_FragCoord.x / u_res.x;
+        float band = band_u(x01);
+        float wave = abs(wave_at(x01));
+        float row_speed = max(0.10 + 0.55 * sin(py * 5.0 + t * 0.6 + sin(px * 1.5) * 0.8 + wave * 1.5), 0.05)
+            + band * 1.1 + u_beat * 0.6;
+        float sx = px + u_dt * row_speed * (1.0 + u_bass * 1.3);
         vec3 prev = sample_prev(vec2(sx, py));
-        float wave = abs(wave_at(clamp(px / (2.0 * aspect) + 0.5, 0.0, 1.0)));
-        float streak = pow(max(sin(py * 22.0 + sin(px * 2.2 + t * 0.5) * 2.5 + t * 1.5) * 0.5 + 0.5, 0.0), 10.0);
-        float intensity = (streak * (0.5 + wave * 0.9) + wave * 0.22) * boost * 0.17;
-        vec3 emit = palette_sample(py * 0.3 + t * 0.08 + wave * 0.18);
+        float streak = pow(max(sin(py * 22.0 + sin(px * 2.2 + t * 0.5) * 2.5 + t * 1.5 + band * 2.0) * 0.5 + 0.5, 0.0), 10.0);
+        float intensity = (streak * (0.15 + wave * 1.0 + band * 0.8) + wave * (0.10 + band * 0.4)) * boost * 0.17;
+        vec3 emit = palette_sample(py * 0.3 + t * 0.08 + wave * 0.18 + band * 0.12);
         color = clamp(prev * decay + emit * intensity, 0.0, 6.0);
     } else if (u_preset == 10) {
         float decay = exp(-u_dt * 2.2);
-        float boost = (0.25 + u_level * 0.8 + u_beat * 0.5) * 0.32;
+        float boost = (u_level * 1.9 + u_beat * 0.6) * 0.32;
         vec3 emit = vec3(0.0);
         for (int i = 0; i < 8; i++) {
             float fi = float(i);
+            float band = band_u(fi / 7.0);
             float vx = 0.24 + fract(fi * 0.137 + 0.11) * 0.32;
             float vy = 0.20 + fract(fi * 0.311 + 0.43) * 0.34;
             float ox = fract(fi * 0.618 + 0.07);
             float oy = fract(fi * 0.414 + 0.53);
             float hue = fract(fi * 0.193 + 0.21);
             float base_radius = 0.055 + fract(fi * 0.271 + 0.33) * 0.035;
-            float cx = (tri_wave(t * vx + ox) * 2.0 - 1.0) * aspect * 0.9;
-            float cy = (tri_wave(t * vy + oy) * 2.0 - 1.0) * 0.9;
-            float radius = max(base_radius + u_bass * 0.045 + u_beat * 0.035, 0.02);
-            vec3 orb_color = palette_sample(hue + t * 0.02);
+            float cx = (tri_wave(t * (vx + band * 0.25) + ox) * 2.0 - 1.0) * aspect * 0.9;
+            float cy = (tri_wave(t * (vy + band * 0.20) + oy) * 2.0 - 1.0) * 0.9;
+            float radius = max(base_radius + u_bass * 0.045 + u_beat * 0.035 + band * 0.055, 0.02);
+            vec3 orb_color = palette_sample(hue + t * 0.02 + band * 0.1);
             float dist2 = (px - cx) * (px - cx) + (py - cy) * (py - cy);
             float glow = exp(-dist2 * 2.6 / (radius * radius));
             float core = 1.0 - smoothstep_f(radius * 0.35, radius, sqrt(dist2));
-            emit += orb_color * (glow * 0.3 + core * 0.85);
+            emit += orb_color * (glow * 0.3 + core * 0.85) * (0.25 + band * 1.15);
         }
         vec3 prev = sample_prev(vec2(px, py));
         color = clamp(prev * decay + emit * boost, 0.0, 6.0);
     } else if (u_preset == 11) {
         float decay = exp(-u_dt * 1.5);
-        float boost = (0.35 + u_level * 0.9 + u_beat * 0.5) * 0.26;
+        float boost = (u_level * 2.0 + u_beat * 0.7) * 0.26;
         vec3 emit = vec3(0.0);
         for (int i = 0; i < 6; i++) {
             float fi = float(i);
+            float band = band_u(fi / 5.0);
             float cx = sin(t * (0.21 + 0.05 * fract(fi * 0.3)) + fi * 1.7) * aspect * 0.32;
             float cy = cos(t * (0.27 + 0.04 * fract(fi * 0.43)) + fi * 2.3) * 0.32;
-            float angle = t * (0.35 + 0.25 * fract(fi * 0.57)) + fi * 0.9 + u_mid * 0.8;
-            float stick_len = 0.28 + 0.22 * fract(fi * 0.71) + u_treble * 0.22;
+            float angle = t * (0.35 + 0.25 * fract(fi * 0.57)) + fi * 0.9 + u_mid * 0.8 + band * 1.2;
+            float stick_len = 0.18 + 0.22 * fract(fi * 0.71) + u_treble * 0.25 + band * 0.45 + u_beat * 0.15;
             vec2 dir = vec2(cos(angle), sin(angle)) * stick_len;
             vec2 center = vec2(cx, cy);
             float dist = seg_dist(vec2(px, py), center + dir, center - dir);
-            vec3 stick_color = palette_sample(fract(fi * 0.17 + 0.1 + t * 0.015));
+            vec3 stick_color = palette_sample(fract(fi * 0.17 + 0.1 + t * 0.015) + band * 0.12);
             float glow = exp(-dist * dist * 70.0);
             float core = 1.0 - smoothstep_f(0.0, 0.035, dist);
-            emit += stick_color * (glow * 0.4 + core * 0.75);
+            emit += stick_color * (glow * 0.4 + core * 0.75) * (0.25 + band * 1.15);
         }
         vec3 prev = sample_prev(vec2(px, py));
         color = clamp(prev * decay + emit * boost, 0.0, 6.0);
     } else if (u_preset == 12) {
         float decay = exp(-u_dt * 2.8);
-        float boost = 0.45 + u_level * 0.9 + u_beat * 0.6;
+        float boost = u_level * 1.9 + u_beat * 0.8;
         float cols = 18.0;
         float vt = 0.5 - py * 0.5;
         float cell_row = max(floor(vt * 28.0), 0.0);
@@ -394,28 +431,32 @@ void main() {
         float ci = min(floor(uv_x * cols), cols - 1.0);
         float in_col = fract(uv_x * cols);
         uint cu = uint(ci);
-        float speed = 0.35 + hash01(cu, 11u) * 0.55 + u_mid * 0.45;
+        float band = band_at(int(floor(ci * float(u_bands_len) / cols)));
+        float speed = 0.15 + hash01(cu, 11u) * 0.4 + u_mid * 0.5 + band * 1.3;
         float fall = fract(t * speed * 0.22 + hash01(cu, 23u)) * 1.5 - 0.25;
         float d = fall - cell_v;
         float trail = (d >= 0.0 && d < 0.65) ? pow(1.0 - d / 0.65, 2.0) : 0.0;
         float head = (d >= 0.0 && d < 0.06) ? 1.0 : 0.0;
-        float band = band_at(int(floor(ci * float(u_bands_len) / cols)));
         float gate = hash01(cu * 73856093u ^ cell_u * 19349663u, 3u);
         float cell_on = gate > 0.3 ? 1.0 : 0.0;
         float gap = (in_col > 0.16 && in_col < 0.84) ? 1.0 : 0.0;
-        float intensity = (trail * (0.35 + band * 0.9) + head * 1.1) * cell_on * gap * boost * 0.34;
-        vec3 emit = palette_sample(0.15 + ci * 0.043 + max(d, 0.0) * 0.35);
+        float intensity = (trail * (0.15 + band * 1.3) + head * (0.3 + band * 1.2)) * cell_on * gap * boost * 0.34;
+        vec3 emit = palette_sample(0.15 + ci * 0.043 + max(d, 0.0) * 0.35 + band * 0.15);
         vec3 prev = sample_prev(vec2(px, py));
         color = clamp(prev * decay + emit * intensity, 0.0, 6.0);
     } else {
         float decay = exp(-u_dt * 1.5);
-        float boost = 0.4 + u_level * 1.0 + u_beat * 0.6;
-        float cr = 0.36 + 0.08 * sin(t * 0.23);
-        float ci_c = 0.42 * cos(t * 0.19) - 0.12 + u_bass * 0.08;
+        float boost = u_level * 2.2 + u_beat * 0.7;
+        float cr = 0.36 + 0.08 * sin(t * 0.23) + (u_bass - 0.3) * 0.12 + u_beat * 0.06;
+        float ci_c = 0.42 * cos(t * 0.19) - 0.12 + (u_mid - 0.3) * 0.12;
         float rot = t * 0.06;
         float sr = sin(rot);
         float rc = cos(rot);
-        vec2 z = vec2(px * rc + py * sr, -px * sr + py * rc) / 1.45;
+        float scale = max(1.45 - u_bass * 0.35 - u_beat * 0.25, 0.9);
+        float x01 = gl_FragCoord.x / u_res.x;
+        float band = band_u(x01);
+        float wave = wave_at(x01);
+        vec2 z = vec2(px * rc + py * sr, -px * sr + py * rc) / scale + vec2(wave * 0.22, band * 0.20);
         float trap = 1.0;
         float orbit = 0.0;
         float escaped = 10.0;
@@ -433,8 +474,9 @@ void main() {
         float filaments = 1.0 - smoothstep_f(0.0, 0.16, trap);
         float intensity = (filaments * 0.7
             + min(orbit / 10.0, 1.0) * 0.5
-            + smooth_i * (1.0 - smooth_i) * 2.0) * boost * 0.16;
-        vec3 emit = palette_sample(0.12 + smooth_i * 0.5 + trap * 0.1 + t * 0.03);
+            + smooth_i * (1.0 - smooth_i) * 2.0)
+            * (0.35 + band * 1.0 + u_level * 0.5) * boost * 0.16;
+        vec3 emit = palette_sample(0.12 + smooth_i * 0.5 + trap * 0.1 + t * 0.03 + band * 0.2);
         vec3 prev = sample_prev(vec2(px, py));
         color = clamp(prev * decay + emit * intensity, 0.0, 6.0);
     }

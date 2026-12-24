@@ -3,7 +3,7 @@ use super::lyrics::{
     with_estimated_timing,
 };
 use super::search::service_tabs_ui;
-use super::text::truncate;
+use super::text::{artist_line, truncate};
 use super::widgets::widget_frame;
 use super::*;
 
@@ -51,7 +51,8 @@ impl RumpApp {
     }
 
     pub(super) fn equalizer_widget_ui(&mut self, ui: &mut egui::Ui) -> bool {
-        let result = equalizer_ui(ui, &mut self.eq_draft);
+        let language = self.language();
+        let result = equalizer_ui(ui, &mut self.eq_draft, language);
         if result.changed {
             self.eq_pending_send = Some(self.eq_draft.clone());
         }
@@ -72,6 +73,7 @@ impl RumpApp {
     }
 
     pub(super) fn toolbar_ui(&mut self, ui: &mut egui::Ui) {
+        let language = self.language();
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
             ui.spacing_mut().button_padding = egui::vec2(5.0, 2.0);
@@ -86,9 +88,9 @@ impl RumpApp {
                         .color(LCD_GREEN),
                 );
                 let (text, color) = if self.connected {
-                    ("on", OK_COLOR)
+                    (tr(language, "on"), OK_COLOR)
                 } else {
-                    ("off", ERROR_COLOR)
+                    (tr(language, "off"), ERROR_COLOR)
                 };
                 ui.label(egui::RichText::new(text).color(color).size(9.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -96,7 +98,7 @@ impl RumpApp {
                         .add(
                             IconButton::new(Icon::Settings, egui::vec2(18.0, 18.0))
                                 .active(self.show_settings)
-                                .tooltip("Settings"),
+                                .tooltip(tr(language, "Settings")),
                         )
                         .clicked()
                     {
@@ -124,8 +126,8 @@ impl RumpApp {
                     toggle(
                         ui,
                         &mut self.show_lyrics,
-                        "Lyrics",
-                        "Show/hide lyrics in visualizer",
+                        tr(language, "Lyrics"),
+                        tr(language, "Show/hide lyrics in visualizer"),
                     );
                     if self.show_lyrics != lyrics_before {
                         if self.show_lyrics {
@@ -139,19 +141,29 @@ impl RumpApp {
                             self.lyrics_window_active = None;
                         }
                     }
-                    toggle(ui, &mut self.show_viz, "Viz", "Show/hide visualizer");
+                    toggle(
+                        ui,
+                        &mut self.show_viz,
+                        tr(language, "Viz"),
+                        tr(language, "Show/hide visualizer"),
+                    );
                     toggle(
                         ui,
                         &mut self.show_playlist,
-                        "Playlist",
-                        "Show/hide playlist",
+                        tr(language, "Playlist"),
+                        tr(language, "Show/hide playlist"),
                     );
-                    toggle(ui, &mut self.show_eq, "EQ", "Show/hide equalizer");
+                    toggle(
+                        ui,
+                        &mut self.show_eq,
+                        tr(language, "EQ"),
+                        tr(language, "Show/hide equalizer"),
+                    );
                     toggle(
                         ui,
                         &mut self.show_controls,
-                        "Controls",
-                        "Show/hide playback controls",
+                        tr(language, "Controls"),
+                        tr(language, "Show/hide playback controls"),
                     );
                     let visibility_after = (
                         self.show_controls,
@@ -169,6 +181,8 @@ impl RumpApp {
     }
 
     pub(super) fn widgets_ui(&mut self, ui: &mut egui::Ui) {
+        let language = self.language();
+        self.layout_viz_height = self.viz_content_height();
         if self.show_controls {
             let led = if self.connected {
                 OK_COLOR
@@ -177,7 +191,8 @@ impl RumpApp {
             };
             let (_, hide, _) = widget_frame(
                 ui,
-                "RUMP PLAYER",
+                tr(language, "RUMP PLAYER"),
+                language,
                 Some(led),
                 |_| {},
                 |_| {},
@@ -194,11 +209,13 @@ impl RumpApp {
             let yandex_configured = self.snapshot.yandex_configured;
             let (_, hide, _) = widget_frame(
                 ui,
-                "PLAYLIST",
+                tr(language, "PLAYLIST"),
+                language,
                 None,
                 |ui| {
                     ui.add_space(6.0);
-                    requested_service = service_tabs_ui(ui, current_service, yandex_configured);
+                    requested_service =
+                        service_tabs_ui(ui, current_service, yandex_configured, language);
                 },
                 |_| {},
                 |ui| self.playlist_ui(ui),
@@ -218,7 +235,8 @@ impl RumpApp {
             let mut toggle_viz_window = false;
             let (_, hide, _) = widget_frame(
                 ui,
-                "VISUALIZER",
+                tr(language, "VISUALIZER"),
+                language,
                 None,
                 |_| {},
                 |ui| {
@@ -226,7 +244,7 @@ impl RumpApp {
                         .add(
                             IconButton::new(Icon::PopOut, egui::vec2(18.0, 15.0))
                                 .active(viz_window_open)
-                                .tooltip("Open visualizer in a new window"),
+                                .tooltip(tr(language, "Open visualizer in a new window")),
                         )
                         .clicked()
                     {
@@ -237,6 +255,7 @@ impl RumpApp {
             );
             if toggle_viz_window {
                 self.show_viz_window = !self.show_viz_window;
+                self.persist_windows();
             }
             if hide {
                 self.show_viz = false;
@@ -251,7 +270,8 @@ impl RumpApp {
             };
             let (_, hide, _) = widget_frame(
                 ui,
-                "EQUALIZER",
+                tr(language, "EQUALIZER"),
+                language,
                 Some(led),
                 |_| {},
                 |_| {},
@@ -265,6 +285,7 @@ impl RumpApp {
     }
 
     pub(super) fn lcd_ui(&self, ui: &mut egui::Ui) {
+        let language = self.language();
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
@@ -311,7 +332,7 @@ impl RumpApp {
                 painter.text(
                     egui::pos2(right_x, rect.top() + 4.0),
                     egui::Align2::LEFT_TOP,
-                    truncate(&track.artist_line(), artist_chars),
+                    truncate(&artist_line(track, language), artist_chars),
                     egui::FontId::monospace(10.0),
                     LCD_ARTIST,
                 );
@@ -363,25 +384,25 @@ impl RumpApp {
                 painter.text(
                     egui::pos2(right_x, rect.top() + 6.0),
                     egui::Align2::LEFT_TOP,
-                    "NO TRACK",
+                    tr(language, "NO TRACK"),
                     egui::FontId::monospace(11.5),
                     LCD_ARTIST,
                 );
             }
         }
         let status = match self.snapshot.status {
-            PlaybackStatus::Stopped => "STOPPED",
-            PlaybackStatus::Loading => "LOADING",
-            PlaybackStatus::Playing => "PLAYING",
-            PlaybackStatus::Paused => "PAUSED",
+            PlaybackStatus::Stopped => tr(language, "STOPPED"),
+            PlaybackStatus::Loading => tr(language, "LOADING"),
+            PlaybackStatus::Playing => tr(language, "PLAYING"),
+            PlaybackStatus::Paused => tr(language, "PAUSED"),
         };
         let repeat = match self.snapshot.repeat {
             RepeatMode::Off => "",
-            RepeatMode::All => " · REPEAT ALL",
-            RepeatMode::One => " · REPEAT ONE",
+            RepeatMode::All => tr(language, " · REPEAT ALL"),
+            RepeatMode::One => tr(language, " · REPEAT ONE"),
         };
         let shuffle = if self.snapshot.shuffle {
-            " · SHUFFLE"
+            tr(language, " · SHUFFLE")
         } else {
             ""
         };
@@ -395,6 +416,7 @@ impl RumpApp {
     }
 
     pub(super) fn controls_ui(&mut self, ui: &mut egui::Ui) {
+        let language = self.language();
         let tx = self.command_tx.clone();
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
 
@@ -429,34 +451,34 @@ impl RumpApp {
             ui.spacing_mut().interact_size.y = 14.0;
             let btn = egui::vec2(30.0, 24.0);
             if ui
-                .add(IconButton::new(Icon::Prev, btn).tooltip("Previous"))
+                .add(IconButton::new(Icon::Prev, btn).tooltip(tr(language, "Previous")))
                 .clicked()
             {
                 send_cmd(&tx, "prev", json!({}));
             }
             let (icon, tip) = match self.snapshot.status {
-                PlaybackStatus::Playing => (Icon::Pause, "Pause"),
-                _ => (Icon::Play, "Play"),
+                PlaybackStatus::Playing => (Icon::Pause, tr(language, "Pause")),
+                _ => (Icon::Play, tr(language, "Play")),
             };
             if ui.add(IconButton::new(icon, btn).tooltip(tip)).clicked() {
                 send_cmd(&tx, "toggle", json!({}));
             }
             if ui
-                .add(IconButton::new(Icon::Stop, btn).tooltip("Stop"))
+                .add(IconButton::new(Icon::Stop, btn).tooltip(tr(language, "Stop")))
                 .clicked()
             {
                 send_cmd(&tx, "stop", json!({}));
             }
             if ui
-                .add(IconButton::new(Icon::Next, btn).tooltip("Next"))
+                .add(IconButton::new(Icon::Next, btn).tooltip(tr(language, "Next")))
                 .clicked()
             {
                 send_cmd(&tx, "next", json!({}));
             }
             let shuffle_tip = if self.snapshot.shuffle {
-                "Shuffle: on (click to disable)"
+                tr(language, "Shuffle: on (click to disable)")
             } else {
-                "Shuffle: off (click to enable)"
+                tr(language, "Shuffle: off (click to enable)")
             };
             if ui
                 .add(
@@ -473,7 +495,12 @@ impl RumpApp {
                 _ => Icon::Repeat,
             };
             let repeat_on = self.snapshot.repeat != RepeatMode::Off;
-            let repeat_tip = format!("Repeat: {} (click to cycle)", self.snapshot.repeat.as_str());
+            let repeat_label = match self.snapshot.repeat {
+                RepeatMode::Off => tr(language, "Off"),
+                RepeatMode::All => tr(language, "All"),
+                RepeatMode::One => tr(language, "One"),
+            };
+            let repeat_tip = tr_fmt(language, "Repeat: {} (click to cycle)", &[repeat_label]);
             if ui
                 .add(
                     IconButton::new(repeat_icon, btn)
@@ -487,7 +514,7 @@ impl RumpApp {
 
             ui.add_space(2.0);
             ui.label(
-                egui::RichText::new("VOL")
+                egui::RichText::new(tr(language, "VOL"))
                     .monospace()
                     .size(9.5)
                     .color(LCD_DIM),
@@ -523,7 +550,7 @@ impl RumpApp {
                 .add(
                     IconButton::new(Icon::Heart, btn)
                         .enabled(yandex && yandex_track)
-                        .tooltip("Like"),
+                        .tooltip(tr(language, "Like")),
                 )
                 .clicked()
             {
@@ -533,7 +560,7 @@ impl RumpApp {
                 .add(
                     IconButton::new(Icon::HeartBroken, btn)
                         .enabled(yandex && yandex_track)
-                        .tooltip("Dislike"),
+                        .tooltip(tr(language, "Dislike")),
                 )
                 .clicked()
             {
@@ -555,7 +582,11 @@ impl RumpApp {
         if !self.connected {
             let message = match &self.connection_error {
                 Some(err) => truncate(err, 70),
-                None => format!("Connecting to {}...", self.socket.display()),
+                None => tr_fmt(
+                    language,
+                    "Connecting to {}...",
+                    &[&self.socket.display().to_string()],
+                ),
             };
             ui.label(egui::RichText::new(message).size(10.0).color(ERROR_COLOR));
         }
@@ -623,10 +654,11 @@ impl RumpApp {
             position_ms,
             &mut self.lyrics_anim,
             scale,
-        ) && lyrics_full_button_ui(ui, panel, scale)
+        ) && lyrics_full_button_ui(ui, panel, scale, self.language())
         {
             self.show_lyrics_window = true;
             self.lyrics_window_active = None;
+            self.persist_windows();
         }
         if self.lyrics_anim.transition.is_some() {
             ui.ctx().request_repaint();
@@ -635,10 +667,18 @@ impl RumpApp {
 
     pub(super) fn viz_ui(&mut self, ui: &mut egui::Ui) {
         let settings = self.viz_settings.clone();
-        let size = egui::vec2(ui.available_width(), self.viz_content_height());
+        let size = egui::vec2(ui.available_width(), self.layout_viz_height);
         let fps = self.ui_state.visualizer.fps_widget;
-        let (inner, painter) =
-            render_visualizer(ui, size, &settings, &self.viz, &mut self.viz_anim, fps);
+        let language = self.language();
+        let (inner, painter) = render_visualizer(
+            ui,
+            size,
+            &settings,
+            &self.viz,
+            &mut self.viz_anim,
+            fps,
+            language,
+        );
         self.lyrics_overlay_ui(ui, &painter, inner, 1.0);
     }
 }
@@ -650,9 +690,10 @@ pub(super) fn render_visualizer(
     viz: &VizFrame,
     runtime: &mut VisualizerRuntime,
     fps: u32,
+    language: Language,
 ) -> (egui::Rect, egui::Painter) {
     match settings.engine {
-        VizEngine::Rump => paint_rump_visualizer(ui, size, viz),
+        VizEngine::Rump => paint_rump_visualizer(ui, size, viz, language),
         VizEngine::Winamp => {
             let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
             let now = Instant::now();
@@ -683,6 +724,7 @@ fn paint_rump_visualizer(
     ui: &mut egui::Ui,
     size: egui::Vec2,
     viz: &VizFrame,
+    language: Language,
 ) -> (egui::Rect, egui::Painter) {
     let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
     let rect = response.rect;
@@ -744,7 +786,7 @@ fn paint_rump_visualizer(
     painter.text(
         inner.left_top() + egui::vec2(2.0, 0.0),
         egui::Align2::LEFT_TOP,
-        format!("peak {:.2}", viz.peak),
+        tr_fmt(language, "peak {:.2}", &[&format!("{:.2}", viz.peak)]),
         egui::FontId::monospace(10.0),
         Color32::from_rgba_unmultiplied(200, 210, 230, 150),
     );

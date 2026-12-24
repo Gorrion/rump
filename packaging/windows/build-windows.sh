@@ -23,7 +23,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
 fi
 
 BIN_DIR="$WORKSPACE/target/$TARGET/release"
-for exe in rump-ui.exe rumpd.exe rump.exe; do
+for exe in rump-ui.exe rumpd.exe rump.exe rump-mcp.exe; do
   if [ ! -f "$BIN_DIR/$exe" ]; then
     echo "missing Windows binary: $BIN_DIR/$exe" >&2
     exit 1
@@ -45,6 +45,7 @@ mkdir -p "$ZIP_ROOT"
 install -m 644 "$BIN_DIR/rump-ui.exe" "$ZIP_ROOT/rump-ui.exe"
 install -m 644 "$BIN_DIR/rumpd.exe" "$ZIP_ROOT/rumpd.exe"
 install -m 644 "$BIN_DIR/rump.exe" "$ZIP_ROOT/rump.exe"
+install -m 644 "$BIN_DIR/rump-mcp.exe" "$ZIP_ROOT/rump-mcp.exe"
 install -m 644 "$README" "$ZIP_ROOT/README.md"
 install -m 644 "$LICENSE" "$ZIP_ROOT/LICENSE"
 (cd "$WORK" && zip -qr "$DIST_DIR/${ZIP_NAME}.zip" "$ZIP_NAME")

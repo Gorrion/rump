@@ -20,6 +20,10 @@ path = "src/bin/rumpd.rs"
 name = "rump"
 path = "src/bin/rump.rs"
 
+[[bin]]
+name = "rump-mcp"
+path = "src/bin/rump-mcp.rs"
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

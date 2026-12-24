@@ -19,7 +19,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
 fi
 
 BIN_DIR="$WORKSPACE/target/release"
-for bin in rump rumpd rump-ui; do
+for bin in rump rumpd rump-mcp rump-ui; do
   if [ ! -x "$BIN_DIR/$bin" ]; then
     echo "missing release binary: $BIN_DIR/$bin" >&2
     exit 1
@@ -45,6 +45,7 @@ mkdir -p \
   "$STAGE/usr/share/icons/hicolor/512x512/apps"
 install -m 755 "$BIN_DIR/rump" "$STAGE/usr/bin/rump"
 install -m 755 "$BIN_DIR/rumpd" "$STAGE/usr/bin/rumpd"
+install -m 755 "$BIN_DIR/rump-mcp" "$STAGE/usr/bin/rump-mcp"
 install -m 755 "$BIN_DIR/rump-ui" "$STAGE/usr/bin/rump-ui"
 install -m 644 "$DESKTOP" "$STAGE/usr/share/applications/rump.desktop"
 install -m 644 "$ICON" "$STAGE/usr/share/icons/hicolor/512x512/apps/rump.png"
@@ -125,6 +126,7 @@ mkdir -p \
   "$TAR_ROOT/share/icons/hicolor/512x512/apps"
 install -m 755 "$BIN_DIR/rump" "$TAR_ROOT/bin/rump"
 install -m 755 "$BIN_DIR/rumpd" "$TAR_ROOT/bin/rumpd"
+install -m 755 "$BIN_DIR/rump-mcp" "$TAR_ROOT/bin/rump-mcp"
 install -m 755 "$BIN_DIR/rump-ui" "$TAR_ROOT/bin/rump-ui"
 install -m 644 "$DESKTOP" "$TAR_ROOT/share/applications/rump.desktop"
 install -m 644 "$ICON" "$TAR_ROOT/share/icons/hicolor/512x512/apps/rump.png"

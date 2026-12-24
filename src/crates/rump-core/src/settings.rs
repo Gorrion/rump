@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::model::EqualizerSettings;
+use crate::model::{EqualizerSettings, RepeatMode};
 use crate::paths::Paths;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -19,6 +19,18 @@ impl Default for HttpSettings {
             enabled: false,
             port: 8080,
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct McpSettings {
+    pub enabled: bool,
+}
+
+impl Default for McpSettings {
+    fn default() -> Self {
+        Self { enabled: false }
     }
 }
 
@@ -61,10 +73,15 @@ pub struct Settings {
     pub music_dirs: Vec<PathBuf>,
     pub audio_device: Option<String>,
     pub http: HttpSettings,
+    pub mcp: McpSettings,
     pub hotkeys: HotkeysSettings,
     pub equalizer: EqualizerSettings,
     /// Remember the last song and position played from a user playlist.
     pub remember_last_played: bool,
+    /// Repeat mode restored on startup.
+    pub repeat: RepeatMode,
+    /// Shuffle mode restored on startup.
+    pub shuffle: bool,
 }
 
 impl Default for Settings {
@@ -81,9 +98,12 @@ impl Default for Settings {
             music_dirs,
             audio_device: None,
             http: HttpSettings::default(),
+            mcp: McpSettings::default(),
             hotkeys: HotkeysSettings::default(),
             equalizer: EqualizerSettings::default(),
             remember_last_played: true,
+            repeat: RepeatMode::Off,
+            shuffle: false,
         }
     }
 }

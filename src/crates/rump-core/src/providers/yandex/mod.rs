@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use crate::error::{Result, RumpError};
 use crate::model::{
     AlbumSummary, ArtistSummary, PlaylistSummary, SearchResult, Station, StreamSource, Track,
+    WaveSummary,
 };
 use crate::providers::MusicProvider;
 use crate::providers::yandex::auth::{TokenSource, TokenStore};
@@ -258,12 +259,37 @@ impl YandexProvider {
         Ok(parse_sequence_tracks(&value))
     }
 
+    /// Returns the personalized waves currently offered by the user's My Wave wheel.
+    pub async fn fetch_wheel_waves(&self) -> Result<Vec<WaveSummary>> {
+        let client = self.require_client().await?;
+        let body = json!({
+            "context": { "type": "WAVE", "data": { "seeds": [MY_WAVE_STATION] } },
+            "feedbacks": [],
+        });
+        let value = client.post_json("/wheel/new", &body).await?;
+        Ok(parse_wheel_waves(&value))
+    }
+
     /// Starts an interactive rotor session seeded by a track and returns the
     /// session id together with its first batch of tracks.
     pub async fn start_wave_session(&self, track_id: &str) -> Result<(String, Vec<Track>)> {
+        self.start_wave_session_seeds(&[format!("track:{track_id}")])
+            .await
+    }
+
+    /// Starts an interactive rotor session for arbitrary wave seeds.
+    pub async fn start_wave_session_seeds(&self, seeds: &[String]) -> Result<(String, Vec<Track>)> {
+        let seeds: Vec<&str> = seeds
+            .iter()
+            .map(|seed| seed.trim())
+            .filter(|seed| !seed.is_empty())
+            .collect();
+        if seeds.is_empty() {
+            return Err(RumpError::Invalid("wave requires at least one seed".into()));
+        }
         let client = self.require_client().await?;
         let body = json!({
-            "seeds": [format!("track:{track_id}")],
+            "seeds": seeds,
             "includeTracksInResponse": true,
             "includeWaveModel": true,
             "interactive": true,
@@ -415,6 +441,16 @@ impl YandexProvider {
             .unwrap_or(title)
             .to_string();
         Ok(PlaylistSummary { uid, kind, title })
+    }
+
+    pub async fn delete_playlist(&self, uid: &str, kind: &str) -> Result<()> {
+        let client = self.require_client().await?;
+        let path = YandexClient::path(
+            "/users/{userId}/playlists/{kind}/delete",
+            &[("userId", uid), ("kind", kind)],
+        );
+        client.post_urlencoded(&path, &[]).await?;
+        Ok(())
     }
 
     pub async fn add_track_to_playlist(&self, uid: &str, kind: &str, track: &Track) -> Result<()> {
@@ -626,6 +662,33 @@ impl YandexProvider {
         Ok(())
     }
 
+    pub async fn send_like_artist(&self, artist_id: &str) -> Result<()> {
+        self.send_like_or_dislike_artist(artist_id, "likes").await
+    }
+
+    pub async fn send_dislike_artist(&self, artist_id: &str) -> Result<()> {
+        self.send_like_or_dislike_artist(artist_id, "dislikes")
+            .await
+    }
+
+    async fn send_like_or_dislike_artist(&self, artist_id: &str, bucket: &str) -> Result<()> {
+        let artist_id = artist_id.trim();
+        if artist_id.is_empty() {
+            return Err(RumpError::Invalid("artist id is required".into()));
+        }
+        let client = self.require_client().await?;
+        let uid = client.uid().await?.to_string();
+        let path = YandexClient::path(
+            "/users/{userId}/likes/artists/add-multiple",
+            &[("userId", &uid)],
+        )
+        .replace("/likes/", &format!("/{bucket}/"));
+        client
+            .post_form(&path, &[("artist-ids", artist_id.to_string())])
+            .await?;
+        Ok(())
+    }
+
     pub async fn send_play_report(&self, track: &Track) -> Result<()> {
         let Some(track_id) = yandex_track_id(track) else {
             return Ok(());
@@ -816,6 +879,10 @@ impl MusicProvider for YandexProvider {
         YandexProvider::add_track_to_playlist(self, uid, kind, track).await
     }
 
+    async fn delete_playlist(&self, uid: &str, kind: &str) -> Result<()> {
+        YandexProvider::delete_playlist(self, uid, kind).await
+    }
+
     async fn remove_track_from_playlist(
         &self,
         uid: &str,
@@ -843,6 +910,14 @@ impl MusicProvider for YandexProvider {
 
     async fn dislike(&self, track: &Track) -> Result<()> {
         self.send_dislike(track).await
+    }
+
+    async fn like_artist(&self, artist_id: &str) -> Result<()> {
+        self.send_like_artist(artist_id).await
+    }
+
+    async fn dislike_artist(&self, artist_id: &str) -> Result<()> {
+        self.send_dislike_artist(artist_id).await
     }
 
     async fn report_play(&self, track: &Track) -> Result<()> {
@@ -943,6 +1018,73 @@ mod tests {
         );
         assert_eq!(parse_timed_lyrics_url(&json!({})), None);
         assert_eq!(parse_timed_lyrics_url(&json!({"downloadUrl": "  "})), None);
+    }
+
+    #[test]
+    fn parses_wheel_wave_items() {
+        let value = json!({
+            "wheelId": "wheel-1",
+            "items": [
+                {
+                    "id": "diversity:discover",
+                    "type": "WAVE",
+                    "style": "DEFAULT",
+                    "description": "top-level description",
+                    "data": {
+                        "wave": {
+                            "name": "Незнакомое",
+                            "description": "Моя волна по характеру",
+                            "seeds": ["diversity:discover"]
+                        }
+                    }
+                },
+                {
+                    "id": "album:1",
+                    "type": "ALBUM",
+                    "data": { "wave": { "name": "Ignored", "seeds": ["album:1"] } }
+                },
+                {
+                    "id": "missing-seeds",
+                    "type": "WAVE",
+                    "data": { "wave": { "name": "No seeds", "seeds": [] } }
+                },
+                {
+                    "id": "no-id",
+                    "type": "WAVE",
+                    "data": {
+                        "wave": {
+                            "name": "Fallback id",
+                            "seeds": [" query-2-vibe:42 "]
+                        }
+                    }
+                },
+                {
+                    "id": "diversity:discover",
+                    "type": "WAVE",
+                    "data": { "wave": { "name": "Duplicate", "seeds": ["dup"] } }
+                },
+                {
+                    "id": "broken",
+                    "type": "WAVE",
+                    "data": {}
+                }
+            ]
+        });
+        let waves = parse_wheel_waves(&value);
+        assert_eq!(waves.len(), 2);
+        assert_eq!(
+            waves[0],
+            WaveSummary {
+                id: "diversity:discover".into(),
+                name: "Незнакомое".into(),
+                description: "Моя волна по характеру".into(),
+                seeds: vec!["diversity:discover".into()],
+            }
+        );
+        assert_eq!(waves[1].id, "no-id");
+        assert_eq!(waves[1].name, "Fallback id");
+        assert_eq!(waves[1].seeds, vec!["query-2-vibe:42"]);
+        assert!(parse_wheel_waves(&json!({})).is_empty());
     }
 
     #[test]

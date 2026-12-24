@@ -93,6 +93,7 @@ pub(super) fn queue_follow_scroll_offset(
 pub(super) fn widget_frame<R>(
     ui: &mut egui::Ui,
     title: &str,
+    language: Language,
     led: Option<Color32>,
     header: impl FnOnce(&mut egui::Ui),
     header_actions: impl FnOnce(&mut egui::Ui),
@@ -122,7 +123,10 @@ pub(super) fn widget_frame<R>(
             header(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add(IconButton::new(Icon::Hide, egui::vec2(18.0, 15.0)).tooltip("Hide widget"))
+                    .add(
+                        IconButton::new(Icon::Hide, egui::vec2(18.0, 15.0))
+                            .tooltip(tr(language, "Hide widget")),
+                    )
                     .clicked()
                 {
                     hide = true;
@@ -187,6 +191,9 @@ pub(super) fn apply_visuals(ctx: &egui::Context) {
     visuals.widgets.open = widget(BUTTON_FILL, CARD_STROKE, LCD_GREEN);
 
     ctx.set_visuals(visuals);
+    ctx.options_mut(|options| {
+        options.input_options.max_double_click_delay = 0.5;
+    });
     ctx.all_styles_mut(|style| {
         style
             .text_styles
@@ -212,6 +219,7 @@ pub(super) fn tree_expand_button(
     ui: &mut egui::Ui,
     key: &SearchNodeKey,
     expanded: bool,
+    language: Language,
     actions: &mut Vec<SearchAction>,
 ) {
     let icon = if expanded {
@@ -219,7 +227,11 @@ pub(super) fn tree_expand_button(
     } else {
         Icon::ChevronRight
     };
-    let tip = if expanded { "Collapse" } else { "Expand" };
+    let tip = if expanded {
+        tr(language, "Collapse")
+    } else {
+        tr(language, "Expand")
+    };
     if ui
         .add(IconButton::new(icon, egui::vec2(16.0, 16.0)).tooltip(tip))
         .clicked()
@@ -343,13 +355,17 @@ pub(super) fn paint_bold_button_text(
     );
 }
 
-pub(super) fn tree_loading_row(ui: &mut egui::Ui, depth: usize) {
+pub(super) fn tree_loading_row(ui: &mut egui::Ui, depth: usize, language: Language) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(2.0, 1.0);
         tree_indent(ui, depth);
         ui.add_space(18.0);
         ui.add(egui::Spinner::new().size(9.0));
-        ui.label(egui::RichText::new("Loading...").weak().size(9.5));
+        ui.label(
+            egui::RichText::new(tr(language, "Loading..."))
+                .weak()
+                .size(9.5),
+        );
     });
 }
 

@@ -27,6 +27,7 @@ rm -rf %{buildroot}
 install -d %{buildroot}%{_bindir}
 install -m 755 @STAGE@/usr/bin/rump %{buildroot}%{_bindir}/rump
 install -m 755 @STAGE@/usr/bin/rumpd %{buildroot}%{_bindir}/rumpd
+install -m 755 @STAGE@/usr/bin/rump-mcp %{buildroot}%{_bindir}/rump-mcp
 install -m 755 @STAGE@/usr/bin/rump-ui %{buildroot}%{_bindir}/rump-ui
 install -d %{buildroot}%{_datadir}/applications
 install -m 644 @STAGE@/usr/share/applications/rump.desktop %{buildroot}%{_datadir}/applications/rump.desktop
@@ -39,6 +40,7 @@ install -m 644 @LICENSE@ %{buildroot}%{_docdir}/rump/LICENSE
 %files
 %{_bindir}/rump
 %{_bindir}/rumpd
+%{_bindir}/rump-mcp
 %{_bindir}/rump-ui
 %{_datadir}/applications/rump.desktop
 %{_datadir}/icons/hicolor/512x512/apps/rump.png

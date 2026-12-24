@@ -10,6 +10,8 @@ use rump_core::ipc::{BlockingStream, connect_blocking};
 use rump_core::{Event, HistoryEntry, MessageLevel, PlayerSnapshot, QueueSnapshot, VizFrame};
 use serde_json::Value;
 
+use crate::i18n::tr_message;
+use crate::prefs::Language;
 use crate::tray::TrayHandle;
 
 pub type Reply = Result<Value, String>;
@@ -25,6 +27,7 @@ pub struct Model {
     pub connection_error: Option<String>,
     pub versions: Versions,
     pub notices: VecDeque<Notice>,
+    pub language: Language,
 }
 
 pub struct Notice {
@@ -99,8 +102,12 @@ pub fn spawn_event_thread(
                         ctx.request_repaint();
                     }
                     Err(err) => {
-                        let message = format!("rumpd unreachable at {}: {err}", socket.display());
                         let mut model = lock_model(&shared);
+                        let message = crate::i18n::tr_fmt(
+                            model.language,
+                            "rumpd unreachable at {}: {}",
+                            &[&socket.display().to_string(), &err.to_string()],
+                        );
                         let changed = model.connection_error.as_deref() != Some(message.as_str());
                         model.connected = false;
                         model.connection_error = Some(message);
@@ -190,9 +197,10 @@ fn apply_event(shared: &SharedModel, event: Event) {
             model.versions.viz = model.versions.viz.wrapping_add(1);
         }
         Event::Message(message) => {
+            let text = tr_message(model.language, &message.text);
             model.notices.push_back(Notice {
                 level: message.level,
-                text: message.text,
+                text,
                 at: Instant::now(),
             });
             while model.notices.len() > 12 {

@@ -7,6 +7,8 @@ use rump_core::{
 };
 use serde_json::Value;
 
+pub mod mcp;
+
 /// Configure stderr logging based on `RUST_LOG` (defaults to `info`).
 pub fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -84,6 +86,9 @@ pub fn format_snapshot(snapshot: &PlayerSnapshot) -> String {
     if let Some(source) = &snapshot.source {
         out.push_str(&format!("Source:    {source}\n"));
     }
+    if let Some(title) = &snapshot.queue_title {
+        out.push_str(&format!("Playlist:  {title}\n"));
+    }
     if let Some(backend) = &snapshot.audio_backend {
         out.push_str(&format!("Audio:     {backend}\n"));
     }
@@ -116,6 +121,7 @@ pub fn format_queue(queue: &QueueSnapshot, current_index: Option<usize>) -> Stri
             TrackSource::Local { path } => format!(" — {}", path.display()),
             TrackSource::Yandex { track_id } => format!(" — ym:{track_id}"),
             TrackSource::Url { url } => format!(" — {url}"),
+            TrackSource::Unavailable => " — unavailable".to_string(),
         };
         out.push_str(&format!(
             "{marker} {:>3}. {}{}\n",

@@ -178,10 +178,7 @@ impl YandexClient {
                 "Yandex API request {path} failed with HTTP {status}"
             )));
         }
-        Ok(match value {
-            Value::Object(mut map) => map.remove("result").unwrap_or(Value::Null),
-            other => other,
-        })
+        Ok(unwrap_result_envelope(value))
     }
 
     /// Account uid, fetched lazily once per client/token.
@@ -222,9 +219,29 @@ pub fn value_to_string(value: &Value) -> Option<String> {
     }
 }
 
+/// Unwrap the usual `{"result": ...}` envelope, passing through endpoints that reply directly.
+fn unwrap_result_envelope(value: Value) -> Value {
+    match value {
+        Value::Object(mut map) => map.remove("result").unwrap_or(Value::Object(map)),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unwraps_result_envelope_and_passes_through_direct_payloads() {
+        let wrapped = serde_json::json!({ "result": { "items": [] } });
+        assert_eq!(
+            unwrap_result_envelope(wrapped),
+            serde_json::json!({ "items": [] })
+        );
+
+        let direct = serde_json::json!({ "wheelId": "abc", "items": [] });
+        assert_eq!(unwrap_result_envelope(direct.clone()), direct);
+    }
 
     #[test]
     fn substitutes_and_encodes_path_parameters() {

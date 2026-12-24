@@ -106,6 +106,10 @@ impl Paths {
         self.config_dir.join("last_playback.json")
     }
 
+    pub fn last_queue_path(&self) -> PathBuf {
+        self.config_dir.join("last_queue.json")
+    }
+
     pub fn streams_cache_dir(&self) -> PathBuf {
         self.cache_dir.join("streams")
     }

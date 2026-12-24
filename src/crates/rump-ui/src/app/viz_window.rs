@@ -8,7 +8,7 @@ impl RumpApp {
         }
         let viewport_id = egui::ViewportId::from_hash_of("rump_viz_window_viewport");
         let builder = egui::ViewportBuilder::default()
-            .with_title("Rump Visualizer")
+            .with_title(tr(self.language(), "Rump Visualizer"))
             .with_app_id("rump-visualizer")
             .with_icon(Arc::new(crate::brand::window_icon()))
             .with_inner_size([720.0, 405.0])
@@ -31,6 +31,7 @@ impl RumpApp {
         });
         if close_requested {
             self.show_viz_window = false;
+            self.persist_windows();
         }
     }
 
@@ -48,6 +49,7 @@ impl RumpApp {
         let size = ui.available_size();
         let settings = self.viz_settings.clone();
         let fps = self.ui_state.visualizer.fps_window;
+        let language = self.language();
         let (inner, painter) = render_visualizer(
             ui,
             size,
@@ -55,6 +57,7 @@ impl RumpApp {
             &self.viz,
             &mut self.viz_window_anim,
             fps,
+            language,
         );
         let scale = ((inner.width() / 330.0) * (inner.height() / 112.0))
             .max(0.0)

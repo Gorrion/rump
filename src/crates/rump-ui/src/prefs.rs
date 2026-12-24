@@ -22,6 +22,11 @@ pub enum SelectedPlaylist {
         track_id: String,
         label: String,
     },
+    PresetWave {
+        id: String,
+        title: String,
+        seeds: Vec<String>,
+    },
     Chart {
         chart_type: String,
         title: String,
@@ -36,6 +41,7 @@ impl SelectedPlaylist {
             Self::Disliked => "Disliked",
             Self::User { title, .. } => title,
             Self::Wave { label, .. } => label,
+            Self::PresetWave { title, .. } => title,
             Self::Chart { title, .. } => title,
         }
     }
@@ -75,21 +81,36 @@ pub fn clamp_window_size(width: f32, height: f32) -> [f32; 2] {
     [width, height]
 }
 
-/// Interface language. Only English ships today; kept persisted for future translations.
+/// Interface language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
     #[default]
     English,
+    Russian,
 }
 
 impl Language {
-    pub const ALL: [Language; 1] = [Language::English];
+    pub const ALL: [Language; 2] = [Language::English, Language::Russian];
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::English => "English",
+        crate::i18n::language_label(self)
+    }
+
+    pub fn from_locale(locale: &str) -> Option<Self> {
+        let base = locale.split(['.', '@']).next().unwrap_or(locale);
+        let primary = base.split(['-', '_']).next().unwrap_or_default();
+        match primary.to_ascii_lowercase().as_str() {
+            "ru" => Some(Self::Russian),
+            "en" => Some(Self::English),
+            _ => None,
         }
+    }
+
+    pub fn system() -> Self {
+        sys_locale::get_locale()
+            .and_then(|locale| Self::from_locale(&locale))
+            .unwrap_or(Self::English)
     }
 }
 
@@ -104,6 +125,12 @@ pub struct UiState {
     pub window_width: Option<f32>,
     /// Last persisted inner window height in points.
     pub window_height: Option<f32>,
+    /// Saved height of the visualizer widget (playlist resize grip).
+    pub viz_height: Option<f32>,
+    /// Whether the detached visualizer window was open.
+    pub show_viz_window: bool,
+    /// Whether the detached lyrics window was open.
+    pub show_lyrics_window: bool,
     /// Whether the playback controls widget was visible.
     pub show_controls: bool,
     /// Whether the playlist widget was visible.
@@ -127,6 +154,9 @@ impl Default for UiState {
             language: Language::English,
             window_width: None,
             window_height: None,
+            viz_height: None,
+            show_viz_window: false,
+            show_lyrics_window: false,
             show_controls: true,
             show_playlist: true,
             show_viz: true,
@@ -151,27 +181,58 @@ impl UiState {
         )
     }
 
+    #[cfg(test)]
     pub fn load(path: &Path) -> Self {
+        Self::load_with_default_language(path, Language::English)
+    }
+
+    pub fn load_for_startup(path: &Path) -> Self {
+        Self::load_with_default_language(path, Language::system())
+    }
+
+    fn load_with_default_language(path: &Path, default_language: Language) -> Self {
+        let defaults = || Self {
+            language: default_language,
+            ..Self::default()
+        };
         match std::fs::read_to_string(path) {
-            Ok(raw) => match serde_json::from_str(&raw) {
-                Ok(state) => state,
+            Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(value) => {
+                    let has_language = value.get("language").is_some();
+                    match serde_json::from_value::<Self>(value) {
+                        Ok(mut state) => {
+                            if !has_language {
+                                state.language = default_language;
+                            }
+                            state
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                path = %path.display(),
+                                error = %err,
+                                "invalid UI state file, using defaults"
+                            );
+                            defaults()
+                        }
+                    }
+                }
                 Err(err) => {
                     tracing::warn!(
                         path = %path.display(),
                         error = %err,
                         "invalid UI state file, using defaults"
                     );
-                    Self::default()
+                    defaults()
                 }
             },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => defaults(),
             Err(err) => {
                 tracing::warn!(
                     path = %path.display(),
                     error = %err,
                     "failed to read UI state, using defaults"
                 );
-                Self::default()
+                defaults()
             }
         }
     }
@@ -228,6 +289,36 @@ impl UiState {
             );
         }
         true
+    }
+
+    pub fn set_viz_height(&mut self, path: &Path, height: f32) {
+        if !height.is_finite() || self.viz_height == Some(height) {
+            return;
+        }
+        self.viz_height = Some(height);
+        if let Err(err) = self.save(path) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to save UI state"
+            );
+        }
+    }
+
+    pub fn set_windows(&mut self, path: &Path, show_viz_window: bool, show_lyrics_window: bool) {
+        if self.show_viz_window == show_viz_window && self.show_lyrics_window == show_lyrics_window
+        {
+            return;
+        }
+        self.show_viz_window = show_viz_window;
+        self.show_lyrics_window = show_lyrics_window;
+        if let Err(err) = self.save(path) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to save UI state"
+            );
+        }
     }
 
     /// Records a wave as most recent, deduping by track id and keeping only the last 10.
@@ -320,8 +411,72 @@ mod tests {
         let loaded = UiState::load(&path);
         assert_eq!(loaded.last_playlist, Some(user));
 
+        let preset = SelectedPlaylist::PresetWave {
+            id: "diversity:discover".into(),
+            title: "Незнакомое".into(),
+            seeds: vec!["diversity:discover".into()],
+        };
+        state.set_last_playlist(&path, Some(preset.clone()));
+        assert_eq!(UiState::load(&path).last_playlist, Some(preset));
+
         state.set_last_playlist(&path, None);
         assert_eq!(UiState::load(&path).last_playlist, None);
+
+        state.set_language(&path, Language::Russian);
+        assert_eq!(UiState::load(&path).language, Language::Russian);
+        state.set_language(&path, Language::English);
+        assert_eq!(UiState::load(&path).language, Language::English);
+    }
+
+    #[test]
+    fn system_language_detection_supports_russian_and_defaults_to_english() {
+        assert_eq!(
+            Language::from_locale("ru_RU.UTF-8"),
+            Some(Language::Russian)
+        );
+        assert_eq!(Language::from_locale("ru-RU"), Some(Language::Russian));
+        assert_eq!(Language::from_locale("RU"), Some(Language::Russian));
+        assert_eq!(
+            Language::from_locale("en_US.UTF-8"),
+            Some(Language::English)
+        );
+        assert_eq!(Language::from_locale("de_DE.UTF-8"), None);
+        assert_eq!(Language::from_locale("C"), None);
+    }
+
+    #[test]
+    fn startup_language_uses_system_only_without_saved_language() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing = dir.path().join("missing.json");
+        assert_eq!(
+            UiState::load_with_default_language(&missing, Language::Russian).language,
+            Language::Russian
+        );
+
+        let legacy = dir.path().join("legacy.json");
+        std::fs::write(&legacy, r#"{"show_eq":true}"#).expect("write");
+        let loaded = UiState::load_with_default_language(&legacy, Language::Russian);
+        assert!(loaded.show_eq);
+        assert_eq!(loaded.language, Language::Russian);
+
+        let invalid = dir.path().join("invalid.json");
+        std::fs::write(&invalid, "not json").expect("write");
+        assert_eq!(
+            UiState::load_with_default_language(&invalid, Language::Russian).language,
+            Language::Russian
+        );
+
+        let saved = dir.path().join("saved.json");
+        std::fs::write(&saved, r#"{"language":"english"}"#).expect("write");
+        assert_eq!(
+            UiState::load_with_default_language(&saved, Language::Russian).language,
+            Language::English
+        );
+        std::fs::write(&saved, r#"{"language":"russian"}"#).expect("write");
+        assert_eq!(
+            UiState::load_with_default_language(&saved, Language::English).language,
+            Language::Russian
+        );
     }
 
     #[test]
@@ -358,6 +513,15 @@ mod tests {
             }
             .title(),
             "Wave by the Song - Artist"
+        );
+        assert_eq!(
+            SelectedPlaylist::PresetWave {
+                id: "diversity:discover".into(),
+                title: "Незнакомое".into(),
+                seeds: vec!["diversity:discover".into()],
+            }
+            .title(),
+            "Незнакомое"
         );
         assert_eq!(
             SelectedPlaylist::Chart {
@@ -448,6 +612,38 @@ mod tests {
     }
 
     #[test]
+    fn layout_and_detached_windows_roundtrip() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("ui-state.json");
+        let defaults = UiState::default();
+        assert_eq!(defaults.viz_height, None);
+        assert!(!defaults.show_viz_window);
+        assert!(!defaults.show_lyrics_window);
+
+        let legacy = dir.path().join("legacy.json");
+        std::fs::write(&legacy, r#"{"show_eq":true}"#).expect("write");
+        let loaded = UiState::load(&legacy);
+        assert_eq!(loaded.viz_height, None);
+        assert!(!loaded.show_viz_window);
+        assert!(!loaded.show_lyrics_window);
+
+        let mut state = UiState::default();
+        state.set_viz_height(&path, 184.5);
+        state.set_windows(&path, true, true);
+        let loaded = UiState::load(&path);
+        assert_eq!(loaded.viz_height, Some(184.5));
+        assert!(loaded.show_viz_window);
+        assert!(loaded.show_lyrics_window);
+
+        state.set_viz_height(&path, f32::NAN);
+        assert_eq!(UiState::load(&path).viz_height, Some(184.5));
+        state.set_windows(&path, false, true);
+        let loaded = UiState::load(&path);
+        assert!(!loaded.show_viz_window);
+        assert!(loaded.show_lyrics_window);
+    }
+
+    #[test]
     fn visualizer_settings_roundtrip_and_defaults() {
         use crate::visualizer::{
             MilkPaletteId, MilkPreset, VizBandwidth, VizColoring, VizEngine, VizMode, VizOscStyle,
@@ -465,7 +661,7 @@ mod tests {
         assert_eq!(defaults.visualizer.bandwidth, VizBandwidth::Random);
         assert_eq!(defaults.visualizer.milk_preset, MilkPreset::Random);
         assert_eq!(defaults.visualizer.milk_palette, MilkPaletteId::Random);
-        assert_eq!(defaults.visualizer.fps_widget, 12);
+        assert_eq!(defaults.visualizer.fps_widget, 24);
         assert_eq!(defaults.visualizer.fps_window, 60);
 
         let legacy = dir.path().join("legacy.json");

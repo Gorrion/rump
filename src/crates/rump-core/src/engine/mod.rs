@@ -17,7 +17,7 @@ use crate::history::History;
 use crate::model::{
     AlbumSummary, ArtistSummary, EqualizerSettings, Message, MessageLevel, PlaybackStatus,
     PlayerSnapshot, PlaylistSummary, QueueSnapshot, RepeatMode, SearchResponse, Station, Track,
-    TrackSource, VizFrame,
+    TrackSource, VizFrame, WaveSummary,
 };
 use crate::paths::Paths;
 use crate::providers::yandex::auth::TokenSource;
@@ -85,6 +85,7 @@ struct State {
     shuffle: bool,
     shuffle_cursor: ShuffleCursor,
     source: Option<String>,
+    queue_title: Option<String>,
     error: Option<String>,
     audio_backend: Option<String>,
     playback_id: u64,
@@ -122,21 +123,96 @@ impl State {
     fn next_index(&mut self, wrap: bool) -> Option<usize> {
         if self.shuffle {
             let len = self.active_list().len();
-            let current = self.active_list().current_index();
-            self.shuffle_cursor.next_index(len, current, wrap)
+            if len == 0 {
+                return None;
+            }
+            let mut current = self.active_list().current_index();
+            for _ in 0..len.saturating_mul(2).max(1) {
+                let index = self.shuffle_cursor.next_index(len, current, wrap)?;
+                if self
+                    .active_list()
+                    .track(index)
+                    .is_some_and(Track::is_playable)
+                {
+                    return Some(index);
+                }
+                current = Some(index);
+            }
+            None
         } else {
-            self.active_list().next_index(wrap)
+            let list = self.active_list();
+            let len = list.len();
+            if len == 0 {
+                return None;
+            }
+            let current = list.current_index();
+            if wrap {
+                let start = current.map_or(0, |index| (index + 1) % len);
+                (0..len)
+                    .map(|offset| (start + offset) % len)
+                    .find(|&index| list.track(index).is_some_and(Track::is_playable))
+            } else {
+                let start = current.map_or(0, |index| index + 1);
+                (start..len).find(|&index| list.track(index).is_some_and(Track::is_playable))
+            }
         }
     }
 
     fn previous_index(&mut self, wrap: bool) -> Option<usize> {
         if self.shuffle {
             let len = self.active_list().len();
-            let current = self.active_list().current_index();
-            self.shuffle_cursor.previous_index(len, current, wrap)
+            if len == 0 {
+                return None;
+            }
+            if self.active_list().current_index().is_none() {
+                return self.next_index(wrap);
+            }
+            let mut current = self.active_list().current_index();
+            for _ in 0..len.saturating_mul(2).max(1) {
+                let index = self.shuffle_cursor.previous_index(len, current, wrap)?;
+                if self
+                    .active_list()
+                    .track(index)
+                    .is_some_and(Track::is_playable)
+                {
+                    return Some(index);
+                }
+                current = Some(index);
+            }
+            None
         } else {
-            self.active_list().previous_index(wrap)
+            let list = self.active_list();
+            let len = list.len();
+            if len == 0 {
+                return None;
+            }
+            match list.current_index() {
+                Some(current) if wrap => {
+                    let start = current + len - 1;
+                    (0..len)
+                        .map(|offset| (start - offset) % len)
+                        .find(|&index| list.track(index).is_some_and(Track::is_playable))
+                }
+                Some(current) => (0..current)
+                    .rev()
+                    .find(|&index| list.track(index).is_some_and(Track::is_playable)),
+                None => (0..len).find(|&index| list.track(index).is_some_and(Track::is_playable)),
+            }
         }
+    }
+
+    fn playable_index_from(&self, start: usize) -> Option<usize> {
+        Self::playable_index_in(self.active_list().tracks(), start)
+    }
+
+    fn playable_index_in(tracks: &[Track], start: usize) -> Option<usize> {
+        if tracks.is_empty() {
+            return None;
+        }
+        let start = start.min(tracks.len() - 1);
+        (0..tracks.len())
+            .map(|offset| (start + offset) % tracks.len())
+            .find(|&index| tracks.get(index).is_some_and(Track::is_playable))
     }
 }
 
@@ -150,6 +226,8 @@ struct Inner {
     paths: Paths,
     state: Mutex<State>,
     settings: Mutex<Settings>,
+    /// Saved user-playlist song waiting for that playlist to be loaded on startup.
+    pending_playback: Mutex<Option<SavedPlayback>>,
     history: Mutex<History>,
     disliked: Mutex<DislikedTracks>,
     yandex: Arc<YandexProvider>,
@@ -176,13 +254,14 @@ pub struct Engine {
     inner: Arc<Inner>,
 }
 
+mod charts;
 mod playback;
 mod providers;
 mod queue;
 mod radio;
 mod session;
 mod state;
-use session::SavedPlayback;
+use session::{SavedPlayback, SavedQueue};
 #[cfg(test)]
 mod tests;
 
@@ -192,6 +271,11 @@ impl Engine {
         let settings = Settings::load_from(&options.paths);
         let saved_playback = if settings.remember_last_played {
             SavedPlayback::load(&options.paths.last_playback_path())
+        } else {
+            None
+        };
+        let saved_queue = if settings.remember_last_played {
+            SavedQueue::load(&options.paths.last_queue_path())
         } else {
             None
         };
@@ -207,6 +291,8 @@ impl Engine {
         let tap = Arc::new(VizTap::new());
         let progress = Arc::new(Progress::new());
         let volume = settings.volume.min(100);
+        let repeat = settings.repeat;
+        let shuffle = settings.shuffle;
 
         let force_null = options.force_null_audio || env_flag("RUMP_AUDIO_NULL");
         let device = options
@@ -242,17 +328,20 @@ impl Engine {
             status: PlaybackStatus::Stopped,
             current: None,
             volume,
-            repeat: RepeatMode::Off,
-            shuffle: false,
+            repeat,
+            shuffle,
             shuffle_cursor: ShuffleCursor::new(),
             source: None,
+            queue_title: None,
             error: None,
             audio_backend: None,
             playback_id: 0,
             radio_generation: 0,
             resume_ms: None,
         };
-        if let Some(position) = saved_playback.and_then(|saved| saved.restore_into(&mut state)) {
+        if let Some(restored) = saved_queue.and_then(SavedQueue::into_restored)
+            && let Some(position) = state.restore_saved_queue(restored)
+        {
             progress.set_position(position);
         }
 
@@ -260,6 +349,7 @@ impl Engine {
             paths: options.paths,
             state: Mutex::new(state),
             settings: Mutex::new(settings),
+            pending_playback: Mutex::new(saved_playback),
             history: Mutex::new(history),
             disliked: Mutex::new(disliked),
             yandex,
@@ -436,8 +526,31 @@ impl Engine {
             }
         };
         if !enabled {
+            self.inner.clear_pending_playback();
             let _ = std::fs::remove_file(self.inner.paths.last_playback_path());
+            self.inner.clear_saved_queue();
         }
+        if changed {
+            self.inner.emit_state();
+        }
+        Ok(())
+    }
+
+    pub fn mcp_enabled(&self) -> bool {
+        lock(&self.inner.settings).mcp.enabled
+    }
+
+    pub fn set_mcp_enabled(&self, enabled: bool) -> Result<()> {
+        let changed = {
+            let mut settings = lock(&self.inner.settings);
+            if settings.mcp.enabled == enabled {
+                false
+            } else {
+                settings.mcp.enabled = enabled;
+                settings.save_to(&self.inner.paths)?;
+                true
+            }
+        };
         if changed {
             self.inner.emit_state();
         }
@@ -473,6 +586,18 @@ impl Engine {
         source: Option<String>,
     ) -> Result<()> {
         self.inner.play_tracks(tracks, start, source).await
+    }
+
+    pub async fn play_tracks_with_title(
+        &self,
+        tracks: Vec<Track>,
+        start: Option<usize>,
+        source: Option<String>,
+        title: Option<String>,
+    ) -> Result<()> {
+        self.inner
+            .play_tracks_with_title(tracks, start, source, title)
+            .await
     }
 
     /// Plays `tracks` song by song without modifying the user queue.
@@ -528,6 +653,34 @@ impl Engine {
         })
     }
 
+    /// Searches Yandex Music (falling back to local tracks) and replaces the
+    /// queue with the top matches, starting playback immediately.
+    pub async fn play_query(&self, query: &str, limit: usize) -> Result<Vec<Track>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err(RumpError::Invalid("query is required".into()));
+        }
+        let limit = limit.clamp(1, 50);
+        let mut tracks = if self.inner.yandex.is_configured() {
+            self.inner.yandex.fetch_search_tracks(query).await?
+        } else {
+            Vec::new()
+        };
+        if tracks.is_empty() {
+            tracks = self.inner.local.search(query, Some(limit));
+        }
+        let mut tracks = self.inner.without_disliked(tracks);
+        tracks.truncate(limit);
+        if tracks.is_empty() {
+            return Err(RumpError::NotFound(format!(
+                "no tracks found for query '{query}'"
+            )));
+        }
+        self.play_tracks(tracks.clone(), Some(0), Some("search".into()))
+            .await?;
+        Ok(tracks)
+    }
+
     pub async fn liked(&self) -> Result<()> {
         self.inner.start_liked(true).await
     }
@@ -566,6 +719,18 @@ impl Engine {
 
     pub async fn load_wave_by_track(&self, track_id: &str) -> Result<()> {
         self.inner.start_wave(track_id, false).await
+    }
+
+    pub async fn wave_by_seeds(&self, seeds: &[String]) -> Result<()> {
+        self.inner.start_wave_seeds(seeds, true).await
+    }
+
+    pub async fn load_wave_by_seeds(&self, seeds: &[String]) -> Result<()> {
+        self.inner.start_wave_seeds(seeds, false).await
+    }
+
+    pub async fn wheel_waves(&self) -> Result<Vec<WaveSummary>> {
+        self.inner.yandex.fetch_wheel_waves().await
     }
 
     pub async fn stations(&self) -> Result<Vec<Station>> {
@@ -652,6 +817,30 @@ impl Engine {
 
     pub async fn user_playlists(&self) -> Result<Vec<PlaylistSummary>> {
         self.inner.yandex.fetch_user_playlists().await
+    }
+
+    pub async fn delete_playlist(&self, uid: &str, kind: &str) -> Result<()> {
+        let uid = uid.trim();
+        let kind = kind.trim();
+        if uid.is_empty() || kind.is_empty() {
+            return Err(RumpError::Invalid(
+                "playlist uid and kind are required".into(),
+            ));
+        }
+        self.inner.yandex.delete_playlist(uid, kind).await?;
+        {
+            let mut state = self.inner.lock_state();
+            if state
+                .queue_playlist
+                .as_ref()
+                .is_some_and(|origin| origin.uid == uid && origin.kind == kind)
+            {
+                state.queue_playlist = None;
+            }
+        }
+        self.inner
+            .emit_message(MessageLevel::Info, "Removed playlist from Yandex");
+        Ok(())
     }
 
     pub async fn add_track_to_playlist(&self, uid: &str, kind: &str, track: &Track) -> Result<()> {
@@ -749,6 +938,27 @@ impl Engine {
         self.inner.remember_dislike(&track);
         self.inner.emit_state();
         self.inner.emit_message(MessageLevel::Info, "Dislike sent");
+        Ok(())
+    }
+
+    pub async fn like_artist(&self, artist_id: &str) -> Result<()> {
+        let artist_id = artist_id.trim();
+        if artist_id.is_empty() {
+            return Err(RumpError::Invalid("artist id is required".into()));
+        }
+        self.inner.yandex.send_like_artist(artist_id).await?;
+        self.inner.emit_message(MessageLevel::Info, "Liked artist");
+        Ok(())
+    }
+
+    pub async fn dislike_artist(&self, artist_id: &str) -> Result<()> {
+        let artist_id = artist_id.trim();
+        if artist_id.is_empty() {
+            return Err(RumpError::Invalid("artist id is required".into()));
+        }
+        self.inner.yandex.send_dislike_artist(artist_id).await?;
+        self.inner
+            .emit_message(MessageLevel::Info, "Disliked artist");
         Ok(())
     }
 
@@ -966,6 +1176,7 @@ impl Engine {
 
     pub async fn shutdown(&self) {
         self.inner.persist_last_playback();
+        self.inner.save_external_queue();
         self.inner.send(AudioCommand::Shutdown);
         if let Some(handle) = lock(&self.inner.login_task).take() {
             handle.abort();

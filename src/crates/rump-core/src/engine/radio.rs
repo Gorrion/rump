@@ -16,8 +16,17 @@ impl Inner {
         track_id: &str,
         autoplay: bool,
     ) -> Result<()> {
+        self.start_wave_seeds(&[format!("track:{track_id}")], autoplay)
+            .await
+    }
+
+    pub(super) async fn start_wave_seeds(
+        self: &Arc<Inner>,
+        seeds: &[String],
+        autoplay: bool,
+    ) -> Result<()> {
         const WAVE_BATCHES: usize = 10;
-        let (session_id, first) = self.yandex.start_wave_session(track_id).await?;
+        let (session_id, first) = self.yandex.start_wave_session_seeds(seeds).await?;
         if first.is_empty() {
             return Err(RumpError::Provider("wave returned no tracks".into()));
         }

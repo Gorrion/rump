@@ -19,7 +19,7 @@ const TAU: f32 = std::f32::consts::TAU;
 const MILK_RENDER_HEIGHT: usize = 56;
 
 /// Default frame rate for the compact visualizer widget.
-pub const DEFAULT_VIZ_FPS_WIDGET: u32 = 12;
+pub const DEFAULT_VIZ_FPS_WIDGET: u32 = 24;
 /// Default frame rate for the detached visualizer window.
 pub const DEFAULT_VIZ_FPS_WINDOW: u32 = 60;
 const MIN_VIZ_FPS: u32 = 1;
@@ -1161,6 +1161,15 @@ impl MilkFrame<'_> {
         self.wave[index]
     }
 
+    fn band_at(&self, t01: f32) -> f32 {
+        if self.bands.is_empty() {
+            return 0.0;
+        }
+        let position = t01.clamp(0.0, 1.0) * (self.bands.len() - 1) as f32;
+        let index = ((position + 0.5) as usize).min(self.bands.len() - 1);
+        self.bands[index].clamp(0.0, 1.0)
+    }
+
     /// Bilinear sample of the previous frame at aspect-corrected coordinates
     /// (`px` in `-aspect..aspect`, `py` in `-1..1`).
     #[inline]
@@ -1208,7 +1217,6 @@ impl MilkdropRuntime {
         };
         self.last_tick = Some(now);
         let dt = dt.clamp(0.001, 0.1);
-        self.time += dt;
         self.frame_index = self.frame_index.wrapping_add(1);
 
         if self.width != width || self.height != height {
@@ -1244,6 +1252,12 @@ impl MilkdropRuntime {
             self.beat_cooldown = 0.18;
         }
         self.beat *= (-dt * 5.0).exp();
+
+        // Animation speed follows the music: near-frozen when silent, full speed
+        // with loud passages and beat kicks.
+        let drive = ((self.level - 0.06) / 0.40).clamp(0.0, 1.0);
+        let flow = 0.10 + drive * 1.5 + self.beat * 0.8;
+        self.time += dt * flow;
 
         if self.wave.len() != frame.waveform.len() {
             self.wave.resize(frame.waveform.len(), 0.0);
@@ -1479,32 +1493,40 @@ fn render_rows(
 fn render_plasma(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let t = f.time;
     let decay = (-f.dt * 1.15).exp();
-    let zoom = (-f.dt * (0.20 + f.bass * 0.55)).exp();
-    let angle = f.dt * (0.32 + f.mid * 0.85);
+    let zoom = (-f.dt * (0.03 + f.bass * 0.55 + f.beat * 0.55)).exp();
+    let angle = f.dt * (0.03 + f.mid * 0.9 + f.beat * 0.35);
     let (sin_a, cos_a) = angle.sin_cos();
-    let warp = 0.07 + f.bass * 0.10;
-    let boost = 0.5 + f.level * 1.5 + f.beat * 0.9;
+    let warp = 0.03 + f.bass * 0.10 + f.beat * 0.06;
+    let boost = f.level * 2.2 + f.beat * 0.9;
     render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
         for x in 0..f.w {
             let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
+            let x01 = (x as f32 + 0.5) / f.w as f32;
+            let band = f.band_at(x01);
+            let wave = f.wave_at(x01);
             let rx = px * cos_a + py * sin_a;
             let ry = -px * sin_a + py * cos_a;
-            let sx = rx * zoom + fast_sin(ry * 3.1 + t * 0.9) * warp;
-            let sy = ry * zoom + fast_sin(rx * 2.7 - t * 0.7) * warp;
+            let sx = rx * zoom
+                + fast_sin(ry * 3.1 + t * 0.9 + band * 2.4 + wave * 1.6) * (warp + band * 0.10);
+            let sy = ry * zoom + fast_sin(rx * 2.7 - t * 0.7 + band * 1.6) * warp;
             let prev = f.sample(front, sx, sy);
 
             let r = (px * px + py * py).sqrt();
-            let field = (fast_sin(px * 2.15 + t * 0.75)
+            let field = ((fast_sin(px * 2.15 + t * 0.75)
                 + fast_sin(py * 1.95 - t * 0.62)
                 + fast_sin((px + py) * 1.55 + t * 0.48)
-                + fast_sin(r * 2.7 - t * 1.5 + f.bass * 2.2))
+                + fast_sin(r * 2.7 - t * 1.5 + f.bass * 2.2 + band * 3.0))
                 * 0.25
-                + 0.5;
+                + 0.5
+                + (band - 0.35) * 0.30)
+                .clamp(0.0, 1.0);
             let blobs = smoothstep(0.5, 0.86, field);
-            let center = fast_exp_neg(r * r * 1.6) * (0.22 + f.bass * 0.9 + f.beat * 0.85);
-            let intensity = (blobs * 0.58 + center) * boost * 0.17;
-            let emit = f.palette.sample(field * 0.62 + t * 0.045 + f.bass * 0.12);
+            let center = fast_exp_neg(r * r * 1.6) * (0.05 + f.bass * 0.9 + f.beat * 0.85);
+            let intensity = (blobs * (0.25 + band * 0.9 + f.level * 0.35) + center) * boost * 0.17;
+            let emit = f
+                .palette
+                .sample(field * 0.62 + t * 0.045 + f.bass * 0.12 + band * 0.22 + wave.abs() * 0.15);
             let index = x * 3;
             row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
             row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
@@ -1516,9 +1538,9 @@ fn render_plasma(front: &[f32], back: &mut [f32], f: &MilkFrame) {
 fn render_vortex(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let t = f.time;
     let decay = (-f.dt * 7.0).exp();
-    let zoom = (-f.dt * (0.15 + f.bass * 0.35)).exp();
-    let spin = f.dt * (0.4 + f.treble * 1.1);
-    let boost = 0.5 + f.level * 1.5 + f.beat;
+    let zoom = (-f.dt * (0.03 + f.bass * 0.45 + f.beat * 0.7)).exp();
+    let spin = f.dt * (0.05 + f.treble * 1.4 + f.beat * 0.9);
+    let boost = f.level * 2.2 + f.beat;
     render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
         for x in 0..f.w {
@@ -1532,16 +1554,27 @@ fn render_vortex(front: &[f32], back: &mut [f32], f: &MilkFrame) {
             let sy = (-px * sin_a + py * cos_a) * zoom;
             let prev = f.sample(front, sx, sy);
 
+            let ring_band = f.band_at((r * 0.55).min(1.0));
+            let wave = f.wave_at((a / TAU + 0.5).clamp(0.0, 1.0)).abs();
             let spoke_gate = smoothstep(0.04, 0.2, r);
             let spiral = a * 3.0 * spoke_gate;
-            let ring = (fast_sin(r * 11.0 + spiral - t * 4.5 + f.bass * 2.0) * 0.5 + 0.5).powi(8);
-            let spokes = (fast_sin(a * 6.0 + r * 2.5 + t * 1.2) * 0.5 + 0.5).powi(2) * spoke_gate;
-            let center = fast_exp_neg(r2 * 6.0) * (f.beat * 1.2 + f.bass * 0.5);
+            let ring = (fast_sin(r * 11.0 + spiral - t * 4.5 + f.bass * 2.0 + ring_band * 4.0)
+                * 0.5
+                + 0.5)
+                .powi(8);
+            let spokes = (fast_sin(a * 6.0 + r * 2.5 + t * 1.2 + wave * 2.5) * 0.5 + 0.5).powi(2)
+                * spoke_gate;
+            let center = fast_exp_neg(r2 * 6.0) * (0.05 + f.beat * 1.2 + f.bass * 0.5);
             let depth = 1.0 / (1.0 + r2 * 0.2);
-            let intensity = (ring * (0.55 + spokes * 0.45) + center) * boost * 0.3 * depth;
+            let intensity = (ring * (0.25 + ring_band * 1.0) * (0.55 + spokes * 0.45)
+                + spokes * (wave * 0.55 + ring_band * 0.3)
+                + center)
+                * boost
+                * 0.3
+                * depth;
             let emit = f
                 .palette
-                .sample(r * 0.42 - t * 0.09 + a * 0.16 + f.bass * 0.18);
+                .sample(r * 0.42 - t * 0.09 + a * 0.16 + f.bass * 0.18 + ring_band * 0.25);
             let index = x * 3;
             row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
             row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
@@ -1554,9 +1587,9 @@ fn render_kaleido(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let t = f.time;
     let half = TAU / 12.0;
     let decay = (-f.dt * 1.0).exp();
-    let zoom = (-f.dt * (0.16 + f.bass * 0.5)).exp();
+    let zoom = (-f.dt * (0.03 + f.bass * 0.5 + f.beat * 0.6)).exp();
     let spin = t * 0.25;
-    let boost = 0.5 + f.level * 1.5 + f.beat;
+    let boost = f.level * 2.2 + f.beat;
     render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
         for x in 0..f.w {
@@ -1578,12 +1611,15 @@ fn render_kaleido(front: &[f32], back: &mut [f32], f: &MilkFrame) {
 
             let t01 = (folded / half).clamp(0.0, 1.0);
             let wave = f.wave_at(t01).abs();
-            let rays = (fast_sin(folded * 14.0 + t * 1.2) * 0.5 + 0.5).powi(2);
-            let rings = (fast_sin(r * 4.2 - t * 1.8) * 0.5 + 0.5).powi(4);
-            let intensity = (rings * 0.45 + rays * (0.25 + wave * 1.1)) * boost * 0.15;
+            let band = f.band_at(t01);
+            let rays = (fast_sin(folded * 14.0 + t * 1.2 + band * 2.5) * 0.5 + 0.5).powi(2);
+            let rings = (fast_sin(r * 4.2 - t * 1.8 + band * 2.0) * 0.5 + 0.5).powi(4);
+            let intensity = (rings * (0.15 + band * 0.9) + rays * (0.10 + wave * 1.3 + band * 0.8))
+                * boost
+                * 0.15;
             let emit = f
                 .palette
-                .sample(t01 * 0.55 + r * 0.3 + t * 0.055 + f.beat * 0.08);
+                .sample(t01 * 0.55 + r * 0.3 + t * 0.055 + f.beat * 0.08 + band * 0.15);
             let index = x * 3;
             row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
             row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
@@ -1599,7 +1635,7 @@ fn render_static(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let row_slot = (f.frame_index / 3) as u32;
     let global_shift = (hash01(frame_slot, 7) - 0.5) * 0.08;
     let decay = (-f.dt * 1.9).exp();
-    let boost = 0.6 + f.beat * 0.8;
+    let boost = f.level * 1.7 + f.beat * 1.0;
     render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
         let by = y / BLOCK;
@@ -1644,15 +1680,18 @@ fn render_static(front: &[f32], back: &mut [f32], f: &MilkFrame) {
 fn render_reaction(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let t = f.time;
     let decay = (-f.dt * 0.85).exp();
-    let zoom = (-f.dt * (0.12 + f.bass * 0.35)).exp();
-    let boost = 0.4 + f.level * 1.0 + f.beat * 0.7;
+    let zoom = (-f.dt * (0.02 + f.bass * 0.4 + f.beat * 0.5)).exp();
+    let boost = f.level * 2.2 + f.beat * 0.8;
     let step = 2.0 / f.h as f32;
     render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
         for x in 0..f.w {
             let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
-            let qx = px * zoom;
-            let qy = py * zoom;
+            let x01 = (x as f32 + 0.5) / f.w as f32;
+            let band = f.band_at(x01);
+            let wave = f.wave_at(x01);
+            let qx = px * zoom + wave * 0.22;
+            let qy = py * zoom + band * 0.20;
             let c0 = f.sample(front, qx, qy);
             let cx1 = f.sample(front, qx + step, qy);
             let cx2 = f.sample(front, qx - step, qy);
@@ -1660,9 +1699,9 @@ fn render_reaction(front: &[f32], back: &mut [f32], f: &MilkFrame) {
             let cy2 = f.sample(front, qx, qy - step);
             let field = fast_sin(qx * 3.1 + fast_sin(qy * 2.3 + t * 0.4) * 1.4 + t * 0.3)
                 * fast_sin(qy * 3.7 - fast_sin(qx * 2.8 - t * 0.35) * 1.2 - t * 0.22);
-            let spots = smoothstep(0.35, 0.85, field + f.bass * 0.35);
+            let spots = smoothstep(0.35, 0.85, field + f.bass * 0.35 + band * 0.55);
             let intensity = spots * boost * 0.13;
-            let emit = f.palette.sample(field * 0.5 + t * 0.04);
+            let emit = f.palette.sample(field * 0.5 + t * 0.04 + band * 0.25);
             let index = x * 3;
             for channel in 0..3 {
                 let blurred =
@@ -1678,16 +1717,22 @@ fn render_reaction(front: &[f32], back: &mut [f32], f: &MilkFrame) {
 fn render_ooze(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let t = f.time;
     let decay = (-f.dt * 2.6).exp();
-    let boost = 0.4 + f.level * 1.0 + f.beat * 0.6;
+    let boost = f.level * 2.2 + f.beat * 0.7;
     let dt = f.dt;
     render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
         for x in 0..f.w {
             let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
-            let speed = (0.35 + 0.3 * fast_sin(px * 2.3 + t * 0.45)).max(0.05) + f.bass * 0.7;
+            let x01 = (x as f32 + 0.5) / f.w as f32;
+            let band = f.band_at(x01);
+            let wave = f.wave_at(x01).abs();
+            let speed = (0.10 + 0.30 * fast_sin(px * 2.3 + t * 0.45)).max(0.05)
+                + f.bass * 0.7
+                + band * 0.9
+                + f.beat * 0.5;
             let sx = px
-                + fast_sin(py * 4.0 + t * 0.6) * 0.06
-                + fast_sin(px * 3.6 + t * 0.7) * (0.08 + f.bass * 0.05);
+                + fast_sin(py * 4.0 + t * 0.6 + wave * 2.0) * (0.03 + band * 0.08)
+                + fast_sin(px * 3.6 + t * 0.7) * (0.04 + f.bass * 0.05 + band * 0.06);
             let sy = py + dt * speed;
             let prev = f.sample(front, sx, sy);
 
@@ -1695,12 +1740,14 @@ fn render_ooze(front: &[f32], back: &mut [f32], f: &MilkFrame) {
                 (fast_sin(px * 6.0 + fast_sin(py * 2.4 + t * 0.5) * 0.9) * 0.5 + 0.5).powi(4);
             let bead =
                 (fast_sin(py * 10.0 + t * 1.1 + fast_sin(px * 3.0) * 1.2) * 0.5 + 0.5).powi(12);
-            let wave = f
-                .wave_at((px / (2.0 * f.aspect) + 0.5).clamp(0.0, 1.0))
-                .abs();
-            let intensity =
-                (stream * 0.55 + bead * (0.6 + wave * 0.8) + wave * 0.15) * boost * 0.16;
-            let emit = f.palette.sample(py * 0.35 + px * 0.15 + t * 0.06);
+            let intensity = (stream * (0.20 + band * 0.9)
+                + bead * (0.25 + wave * 1.1)
+                + wave * (0.10 + band * 0.35))
+                * boost
+                * 0.16;
+            let emit = f
+                .palette
+                .sample(py * 0.35 + px * 0.15 + t * 0.06 + band * 0.18);
             let index = x * 3;
             row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
             row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
@@ -1712,25 +1759,31 @@ fn render_ooze(front: &[f32], back: &mut [f32], f: &MilkFrame) {
 fn render_tides(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let t = f.time;
     let decay = (-f.dt * 1.35).exp();
-    let zoom = (-f.dt * 0.08).exp();
-    let boost = 0.35 + f.level * 1.0 + f.beat * 0.6;
+    let zoom = (-f.dt * (0.02 + f.bass * 0.25 + f.beat * 0.4)).exp();
+    let boost = f.level * 2.2 + f.beat * 0.7;
     render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
         for x in 0..f.w {
             let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
-            let wave_x = fast_sin(px * 2.2 + t * 0.85) * (0.05 + f.bass * 0.08);
-            let wave_y = fast_sin(py * 3.1 - t * 0.7) * 0.04;
+            let x01 = (x as f32 + 0.5) / f.w as f32;
+            let band = f.band_at(x01);
+            let wave = f.wave_at(x01).abs();
+            let wave_x = fast_sin(px * 2.2 + t * 0.85 + wave * 1.5)
+                * (0.02 + f.bass * 0.10 + band * 0.12 + wave * 0.10);
+            let wave_y = fast_sin(py * 3.1 - t * 0.7 + band * 2.0) * (0.02 + band * 0.06);
             let prev = f.sample(front, (px + wave_y) * zoom, (py + wave_x) * zoom);
 
             let field = fast_sin(px * 1.8 + fast_sin(py * 2.1 + t * 0.5) * 1.3 + t * 0.4) * 0.5
                 + fast_sin(py * 2.6 - t * 0.33 + px * 0.8) * 0.5;
-            let foam = smoothstep(0.55, 0.92, field * 0.5 + 0.5);
+            let foam = smoothstep(0.55, 0.92, field * 0.5 + 0.5 + band * 0.25);
             let crest = (field * 0.5 + 0.5).powi(6);
-            let wave = f
-                .wave_at((px / (2.0 * f.aspect) + 0.5).clamp(0.0, 1.0))
-                .abs();
-            let intensity = (foam * 0.7 + crest * 0.45 + wave * foam * 0.4) * boost * 0.14;
-            let emit = f.palette.sample(field * 0.3 + py * 0.12 + t * 0.035);
+            let intensity =
+                (foam * (0.25 + band * 0.9) + crest * (0.15 + wave * 0.8) + wave * foam * 0.5)
+                    * boost
+                    * 0.14;
+            let emit = f
+                .palette
+                .sample(field * 0.3 + py * 0.12 + t * 0.035 + band * 0.2);
             let index = x * 3;
             row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
             row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
@@ -1742,34 +1795,39 @@ fn render_tides(front: &[f32], back: &mut [f32], f: &MilkFrame) {
 fn render_pond(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let t = f.time;
     let decay = (-f.dt * 1.25).exp();
-    let zoom = (-f.dt * (0.10 + f.bass * 0.28)).exp();
-    let boost = 0.4 + f.level * 1.0 + f.beat * 0.6;
+    let zoom = (-f.dt * (0.02 + f.bass * 0.3 + f.beat * 0.5)).exp();
+    let boost = f.level * 2.2 + f.beat * 0.7;
     let cx = fast_sin(t * 0.5) * f.aspect * 0.35;
     let cy = fast_cos(t * 0.37) * 0.35;
     render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
         for x in 0..f.w {
             let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
+            let x01 = (x as f32 + 0.5) / f.w as f32;
+            let band = f.band_at(x01);
+            let wave = f.wave_at(x01).abs();
             let dx = px - cx;
             let dy = py - cy;
             let dist = (dx * dx + dy * dy).sqrt();
-            let ripple = fast_sin(dist * 16.0 - t * 4.5 + f.bass * 2.5) * fast_exp_neg(dist * 1.2);
-            let bend = ripple * (0.035 + f.mid * 0.05) / (dist + 0.0001);
+            let ripple = fast_sin(dist * 16.0 - t * 4.5 + f.bass * 2.5 + band * 3.0)
+                * fast_exp_neg(dist * 1.2);
+            let bend = ripple * (0.02 + f.mid * 0.05 + band * 0.08 + wave * 0.05) / (dist + 0.0001);
             let prev = f.sample(front, px * zoom + dx * bend, py * zoom + dy * bend);
 
-            let rings =
-                (fast_sin(dist * 14.0 - t * 4.2) * 0.5 + 0.5).powi(8) * fast_exp_neg(dist * 0.9);
+            let rings = (fast_sin(dist * 14.0 - t * 4.2 + band * 2.5) * 0.5 + 0.5).powi(8)
+                * fast_exp_neg(dist * 0.9);
             let blob = smoothstep(
                 0.45,
                 0.85,
                 fast_sin(px * 2.4 + t * 0.6) * fast_sin(py * 2.8 - t * 0.5) * 0.5 + 0.5,
             );
-            let wave = f
-                .wave_at((px / (2.0 * f.aspect) + 0.5).clamp(0.0, 1.0))
-                .abs();
-            let intensity =
-                (rings * (0.65 + f.bass * 0.5) + blob * 0.22 + wave * blob * 0.2) * boost * 0.16;
-            let emit = f.palette.sample(dist * 0.28 - t * 0.05 + blob * 0.22);
+            let intensity = (rings * (0.25 + f.bass * 0.5 + band * 0.9)
+                + blob * (0.08 + wave * 0.5 + band * 0.25))
+                * boost
+                * 0.16;
+            let emit = f
+                .palette
+                .sample(dist * 0.28 - t * 0.05 + blob * 0.22 + band * 0.18);
             let index = x * 3;
             row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
             row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
@@ -1781,31 +1839,37 @@ fn render_pond(front: &[f32], back: &mut [f32], f: &MilkFrame) {
 fn render_curve(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let t = f.time;
     let decay = (-f.dt * 1.0).exp();
-    let boost = 0.4 + f.level * 1.0 + f.beat * 0.6;
+    let boost = f.level * 2.2 + f.beat * 0.7;
     let dt = f.dt;
     render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
         for x in 0..f.w {
             let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
+            let x01 = (x as f32 + 0.5) / f.w as f32;
+            let band = f.band_at(x01);
+            let wave = f.wave_at(x01).abs();
             let r2 = px * px + py * py;
             let r = r2.sqrt() + 0.0001;
-            let twist = dt * (0.25 + f.mid * 0.7) * (0.35 + r * 0.65);
+            let twist = dt * (0.03 + f.mid * 0.7 + f.beat * 0.4) * (0.35 + r * 0.65);
             let (sin_a, cos_a) = (fast_sin(twist), fast_cos(twist));
             let rx = px * cos_a + py * sin_a;
             let ry = -px * sin_a + py * cos_a;
-            let lens = 1.0 / (1.0 + r2 * (0.30 + f.bass * 0.25));
-            let zoom = (-dt * (0.08 + f.bass * 0.25)).exp();
+            let lens = 1.0 / (1.0 + r2 * (0.20 + f.bass * 0.25 + f.beat * 0.2));
+            let zoom = (-dt * (0.02 + f.bass * 0.25 + f.beat * 0.4)).exp();
             let bend = zoom * (0.85 + 0.25 * lens);
-            let prev = f.sample(front, rx * bend, ry * bend);
+            let prev = f.sample(front, rx * bend + wave * 0.15, ry * bend + band * 0.12);
 
             let angle = fast_atan2(py, px);
-            let sweep = fast_sin(r * 9.0 - t * 1.3 + angle * 2.0) * 0.5 + 0.5;
+            let sweep = fast_sin(r * 9.0 - t * 1.3 + angle * 2.0 + band * 3.0) * 0.5 + 0.5;
             let rings = sweep.powi(10);
-            let grid = (fast_sin(px * 4.0 + t * 0.4) * fast_sin(py * 4.0 - t * 0.3))
+            let grid = (fast_sin(px * 4.0 + t * 0.4 + band * 2.0) * fast_sin(py * 4.0 - t * 0.3))
                 .clamp(0.0, 1.0)
                 .powi(4);
-            let intensity = (rings * 0.7 + grid * 0.5) * boost * 0.15;
-            let emit = f.palette.sample(r * 0.3 + angle * 0.08 + t * 0.04);
+            let intensity =
+                (rings * (0.2 + band * 1.1) + grid * (0.15 + wave * 0.9)) * boost * 0.15;
+            let emit = f
+                .palette
+                .sample(r * 0.3 + angle * 0.08 + t * 0.04 + band * 0.2);
             let index = x * 3;
             row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
             row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
@@ -1817,25 +1881,35 @@ fn render_curve(front: &[f32], back: &mut [f32], f: &MilkFrame) {
 fn render_drag(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let t = f.time;
     let decay = (-f.dt * 2.2).exp();
-    let boost = 0.4 + f.level * 1.0 + f.beat * 0.6;
+    let boost = f.level * 2.2 + f.beat * 0.7;
     let dt = f.dt;
     render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
         for x in 0..f.w {
             let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
-            let row_speed =
-                (0.35 + 0.55 * fast_sin(py * 5.0 + t * 0.6 + fast_sin(px * 1.5) * 0.8)).max(0.05);
-            let sx = px + dt * row_speed * (1.2 + f.bass * 1.3);
+            let x01 = (x as f32 + 0.5) / f.w as f32;
+            let band = f.band_at(x01);
+            let wave = f.wave_at(x01).abs();
+            let row_speed = (0.10
+                + 0.55 * fast_sin(py * 5.0 + t * 0.6 + fast_sin(px * 1.5) * 0.8 + wave * 1.5))
+            .max(0.05)
+                + band * 1.1
+                + f.beat * 0.6;
+            let sx = px + dt * row_speed * (1.0 + f.bass * 1.3);
             let prev = f.sample(front, sx, py);
 
-            let wave = f
-                .wave_at((px / (2.0 * f.aspect) + 0.5).clamp(0.0, 1.0))
-                .abs();
-            let streak = (fast_sin(py * 22.0 + fast_sin(px * 2.2 + t * 0.5) * 2.5 + t * 1.5) * 0.5
-                + 0.5)
-                .powi(10);
-            let intensity = (streak * (0.5 + wave * 0.9) + wave * 0.22) * boost * 0.17;
-            let emit = f.palette.sample(py * 0.3 + t * 0.08 + wave * 0.18);
+            let streak =
+                (fast_sin(py * 22.0 + fast_sin(px * 2.2 + t * 0.5) * 2.5 + t * 1.5 + band * 2.0)
+                    * 0.5
+                    + 0.5)
+                    .powi(10);
+            let intensity = (streak * (0.15 + wave * 1.0 + band * 0.8)
+                + wave * (0.10 + band * 0.4))
+                * boost
+                * 0.17;
+            let emit = f
+                .palette
+                .sample(py * 0.3 + t * 0.08 + wave * 0.18 + band * 0.12);
             let index = x * 3;
             row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
             row[index + 1] = (prev[1] * decay + emit[1] * intensity).clamp(0.0, 6.0);
@@ -1847,8 +1921,8 @@ fn render_drag(front: &[f32], back: &mut [f32], f: &MilkFrame) {
 fn render_orbs(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let t = f.time;
     let decay = (-f.dt * 2.2).exp();
-    let intensity = (0.25 + f.level * 0.8 + f.beat * 0.5) * 0.32;
-    let orbs: [(f32, f32, f32, [f32; 3]); 8] = std::array::from_fn(|index| {
+    let intensity = (f.level * 1.9 + f.beat * 0.6) * 0.32;
+    let orbs: [(f32, f32, f32, [f32; 3], f32); 8] = std::array::from_fn(|index| {
         let fi = index as f32;
         let vx = 0.24 + frac(fi * 0.137 + 0.11) * 0.32;
         let vy = 0.20 + frac(fi * 0.311 + 0.43) * 0.34;
@@ -1856,11 +1930,12 @@ fn render_orbs(front: &[f32], back: &mut [f32], f: &MilkFrame) {
         let oy = frac(fi * 0.414 + 0.53);
         let hue = frac(fi * 0.193 + 0.21);
         let base_radius = 0.055 + frac(fi * 0.271 + 0.33) * 0.035;
-        let cx = (tri_wave(t * vx + ox) * 2.0 - 1.0) * f.aspect * 0.9;
-        let cy = (tri_wave(t * vy + oy) * 2.0 - 1.0) * 0.9;
-        let radius = (base_radius + f.bass * 0.045 + f.beat * 0.035).max(0.02);
-        let color = f.palette.sample(hue + t * 0.02);
-        (cx, cy, radius, color)
+        let band = f.band_at(fi / 7.0);
+        let cx = (tri_wave(t * (vx + band * 0.25) + ox) * 2.0 - 1.0) * f.aspect * 0.9;
+        let cy = (tri_wave(t * (vy + band * 0.20) + oy) * 2.0 - 1.0) * 0.9;
+        let radius = (base_radius + f.bass * 0.045 + f.beat * 0.035 + band * 0.055).max(0.02);
+        let color = f.palette.sample(hue + t * 0.02 + band * 0.1);
+        (cx, cy, radius, color, band)
     });
     render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
@@ -1868,13 +1943,13 @@ fn render_orbs(front: &[f32], back: &mut [f32], f: &MilkFrame) {
             let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
             let prev = f.sample(front, px, py);
             let mut emit = [0.0f32; 3];
-            for &(cx, cy, radius, color) in &orbs {
+            for &(cx, cy, radius, color, band) in &orbs {
                 let dx = px - cx;
                 let dy = py - cy;
                 let dist2 = dx * dx + dy * dy;
                 let glow = fast_exp_neg(dist2 * 2.6 / (radius * radius));
                 let core = 1.0 - smoothstep(radius * 0.35, radius, dist2.sqrt());
-                let weight = glow * 0.3 + core * 0.85;
+                let weight = (glow * 0.3 + core * 0.85) * (0.25 + band * 1.15);
                 emit[0] += color[0] * weight;
                 emit[1] += color[1] * weight;
                 emit[2] += color[2] * weight;
@@ -1906,17 +1981,20 @@ fn segment_distance(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32
 fn render_glow(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let t = f.time;
     let decay = (-f.dt * 1.5).exp();
-    let intensity = (0.35 + f.level * 0.9 + f.beat * 0.5) * 0.26;
-    let sticks: [(f32, f32, f32, f32, [f32; 3]); 6] = std::array::from_fn(|index| {
+    let intensity = (f.level * 2.0 + f.beat * 0.7) * 0.26;
+    let sticks: [(f32, f32, f32, f32, [f32; 3], f32); 6] = std::array::from_fn(|index| {
         let fi = index as f32;
+        let band = f.band_at(fi / 5.0);
         let cx = fast_sin(t * (0.21 + 0.05 * frac(fi * 0.3)) + fi * 1.7) * f.aspect * 0.32;
         let cy = fast_cos(t * (0.27 + 0.04 * frac(fi * 0.43)) + fi * 2.3) * 0.32;
-        let angle = t * (0.35 + 0.25 * frac(fi * 0.57)) + fi * 0.9 + f.mid * 0.8;
-        let length = 0.28 + 0.22 * frac(fi * 0.71) + f.treble * 0.22;
+        let angle = t * (0.35 + 0.25 * frac(fi * 0.57)) + fi * 0.9 + f.mid * 0.8 + band * 1.2;
+        let length = 0.18 + 0.22 * frac(fi * 0.71) + f.treble * 0.25 + band * 0.45 + f.beat * 0.15;
         let dx = fast_cos(angle) * length;
         let dy = fast_sin(angle) * length;
-        let color = f.palette.sample(frac(fi * 0.17 + 0.1 + t * 0.015));
-        (cx + dx, cy + dy, cx - dx, cy - dy, color)
+        let color = f
+            .palette
+            .sample(frac(fi * 0.17 + 0.1 + t * 0.015) + band * 0.12);
+        (cx + dx, cy + dy, cx - dx, cy - dy, color, band)
     });
     render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
@@ -1924,11 +2002,11 @@ fn render_glow(front: &[f32], back: &mut [f32], f: &MilkFrame) {
             let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
             let prev = f.sample(front, px, py);
             let mut emit = [0.0f32; 3];
-            for &(ax, ay, bx, by, color) in &sticks {
+            for &(ax, ay, bx, by, color, band) in &sticks {
                 let dist = segment_distance(px, py, ax, ay, bx, by);
                 let glow = fast_exp_neg(dist * dist * 70.0);
                 let core = 1.0 - smoothstep(0.0, 0.035, dist);
-                let weight = glow * 0.4 + core * 0.75;
+                let weight = (glow * 0.4 + core * 0.75) * (0.25 + band * 1.15);
                 emit[0] += color[0] * weight;
                 emit[1] += color[1] * weight;
                 emit[2] += color[2] * weight;
@@ -1944,7 +2022,7 @@ fn render_glow(front: &[f32], back: &mut [f32], f: &MilkFrame) {
 fn render_matrix(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let t = f.time;
     let decay = (-f.dt * 2.8).exp();
-    let boost = 0.45 + f.level * 0.9 + f.beat * 0.6;
+    let boost = f.level * 1.9 + f.beat * 0.8;
     let cols = 18.0f32;
     render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
@@ -1958,7 +2036,13 @@ fn render_matrix(front: &[f32], back: &mut [f32], f: &MilkFrame) {
             let ci = (uv_x * cols).floor().min(cols - 1.0);
             let in_col = frac(uv_x * cols);
             let ci_u = ci as u32;
-            let speed = 0.35 + hash01(ci_u, 11) * 0.55 + f.mid * 0.45;
+            let band = if f.bands.is_empty() {
+                0.0
+            } else {
+                let index = ((ci as usize) * f.bands.len() / cols as usize).min(f.bands.len() - 1);
+                f.bands[index].clamp(0.0, 1.0)
+            };
+            let speed = 0.15 + hash01(ci_u, 11) * 0.4 + f.mid * 0.5 + band * 1.3;
             let fall = frac(t * speed * 0.22 + hash01(ci_u, 23)) * 1.5 - 0.25;
             let d = fall - cell_v;
             let trail = if (0.0..0.65).contains(&d) {
@@ -1967,12 +2051,6 @@ fn render_matrix(front: &[f32], back: &mut [f32], f: &MilkFrame) {
                 0.0
             };
             let head = if (0.0..0.06).contains(&d) { 1.0 } else { 0.0 };
-            let band = if f.bands.is_empty() {
-                0.0
-            } else {
-                let index = ((ci as usize) * f.bands.len() / cols as usize).min(f.bands.len() - 1);
-                f.bands[index].clamp(0.0, 1.0)
-            };
             let gate = hash01(
                 ci_u.wrapping_mul(73_856_093) ^ cell_u.wrapping_mul(19_349_663),
                 3,
@@ -1984,8 +2062,12 @@ fn render_matrix(front: &[f32], back: &mut [f32], f: &MilkFrame) {
                 0.0
             };
             let intensity =
-                ((trail * (0.35 + band * 0.9) + head * 1.1) * cell_on * gap) * boost * 0.34;
-            let emit = f.palette.sample(0.15 + ci * 0.043 + d.max(0.0) * 0.35);
+                ((trail * (0.15 + band * 1.3) + head * (0.3 + band * 1.2)) * cell_on * gap)
+                    * boost
+                    * 0.34;
+            let emit = f
+                .palette
+                .sample(0.15 + ci * 0.043 + d.max(0.0) * 0.35 + band * 0.15);
             let prev = f.sample(front, px, py);
             let index = x * 3;
             row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
@@ -1998,18 +2080,21 @@ fn render_matrix(front: &[f32], back: &mut [f32], f: &MilkFrame) {
 fn render_fractal(front: &[f32], back: &mut [f32], f: &MilkFrame) {
     let t = f.time;
     let decay = (-f.dt * 1.5).exp();
-    let boost = 0.4 + f.level * 1.0 + f.beat * 0.6;
-    let cx = 0.36 + 0.08 * fast_sin(t * 0.23);
-    let cy = 0.42 * fast_cos(t * 0.19) - 0.12 + f.bass * 0.08;
+    let boost = f.level * 2.2 + f.beat * 0.7;
+    let cx = 0.36 + 0.08 * fast_sin(t * 0.23) + (f.bass - 0.3) * 0.12 + f.beat * 0.06;
+    let cy = 0.42 * fast_cos(t * 0.19) - 0.12 + (f.mid - 0.3) * 0.12;
     let rot = t * 0.06;
     let (sin_r, cos_r) = (fast_sin(rot), fast_cos(rot));
-    let scale = 1.45;
+    let scale = (1.45 - f.bass * 0.35 - f.beat * 0.25).max(0.9);
     render_rows(f, back, move |f, y, row| {
         let py = (y as f32 + 0.5) / f.h as f32 * 2.0 - 1.0;
         for x in 0..f.w {
             let px = ((x as f32 + 0.5) / f.w as f32 * 2.0 - 1.0) * f.aspect;
-            let mut zx = (px * cos_r + py * sin_r) / scale;
-            let mut zy = (-px * sin_r + py * cos_r) / scale;
+            let x01 = (x as f32 + 0.5) / f.w as f32;
+            let band = f.band_at(x01);
+            let wave = f.wave_at(x01);
+            let mut zx = (px * cos_r + py * sin_r) / scale + wave * 0.22;
+            let mut zy = (-px * sin_r + py * cos_r) / scale + band * 0.20;
             let mut trap = 1.0f32;
             let mut orbit = 0.0f32;
             let mut escaped = 10.0f32;
@@ -2030,11 +2115,12 @@ fn render_fractal(front: &[f32], back: &mut [f32], f: &MilkFrame) {
             let filaments = 1.0 - smoothstep(0.0, 0.16, trap);
             let intensity =
                 (filaments * 0.7 + (orbit / 10.0).min(1.0) * 0.5 + smooth * (1.0 - smooth) * 2.0)
+                    * (0.35 + band * 1.0 + f.level * 0.5)
                     * boost
                     * 0.16;
             let emit = f
                 .palette
-                .sample(0.12 + smooth * 0.5 + trap * 0.1 + t * 0.03);
+                .sample(0.12 + smooth * 0.5 + trap * 0.1 + t * 0.03 + band * 0.2);
             let prev = f.sample(front, px, py);
             let index = x * 3;
             row[index] = (prev[0] * decay + emit[0] * intensity).clamp(0.0, 6.0);
@@ -2567,11 +2653,11 @@ mod tests {
     #[test]
     fn visualizer_fps_defaults_and_clamps_interval() {
         let defaults = VisualizerSettings::default();
-        assert_eq!(defaults.fps_widget, 12);
+        assert_eq!(defaults.fps_widget, 24);
         assert_eq!(defaults.fps_window, 60);
         assert_eq!(
             defaults.widget_frame_interval(),
-            Duration::from_secs_f32(1.0 / 12.0)
+            Duration::from_secs_f32(1.0 / 24.0)
         );
         assert_eq!(
             defaults.window_frame_interval(),
@@ -2580,7 +2666,7 @@ mod tests {
 
         let legacy: VisualizerSettings =
             serde_json::from_str(r#"{"peaks":false}"#).expect("deserialize legacy settings");
-        assert_eq!(legacy.fps_widget, 12);
+        assert_eq!(legacy.fps_widget, 24);
         assert_eq!(legacy.fps_window, 60);
         assert!(!legacy.peaks);
 
@@ -2648,6 +2734,44 @@ mod tests {
                 "preset {preset:?} rendered an almost black frame"
             );
         }
+    }
+
+    #[test]
+    fn milk_renderer_reacts_to_audio_energy() {
+        let settings = VisualizerSettings {
+            milk_preset: MilkPreset::Plasma,
+            milk_palette: MilkPaletteId::Aurora,
+            ..VisualizerSettings::default()
+        };
+        let run = |input: VizFrame| {
+            let mut runtime = VisualizerRuntime::default();
+            let start = Instant::now();
+            let mut now = start;
+            for _ in 0..12 {
+                now += std::time::Duration::from_millis(33);
+                let dt = runtime
+                    .milk
+                    .advance(&input, &settings, now, 160, MILK_RENDER_HEIGHT);
+                runtime.milk.render_frame(&settings, dt);
+            }
+            (runtime.milk.luminance_sum(), runtime.milk.time)
+        };
+        let silent = frame(vec![0.0; 64], vec![0.0; 128]);
+        let active = frame(
+            vec![0.8; 64],
+            (0..128).map(|index| (index as f32 * 0.2).sin()).collect(),
+        );
+        let (silent_lum, silent_time) = run(silent);
+        let (active_lum, active_time) = run(active);
+        assert!(
+            active_lum > silent_lum * 2.0,
+            "active frame {active_lum} should be much brighter than silent {silent_lum}"
+        );
+        assert!(
+            active_time > silent_time * 2.0,
+            "animation should run faster with music ({active_time} vs {silent_time})"
+        );
+        assert!(silent_lum < 5.0, "silence should fade out: {silent_lum}");
     }
 
     #[test]

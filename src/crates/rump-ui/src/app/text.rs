@@ -79,16 +79,29 @@ pub(super) fn fit_song_row_text(
     format!("{prefix}{artist_part}{sep}{title_part}")
 }
 
-pub(super) fn track_display(track: &Track) -> String {
+pub(super) fn artist_line(track: &Track, language: Language) -> String {
     if track.artists.is_empty() {
-        track.title.clone()
+        tr(language, "Unknown artist").to_string()
     } else {
-        format!("{} — {}", track.title, track.artist_line())
+        track.artist_line()
     }
 }
 
-pub(super) fn song_tooltip(track: &Track) -> String {
-    format!("{} — {}", track.artist_line(), track.title)
+pub(super) fn track_display(track: &Track, language: Language) -> String {
+    if track.artists.is_empty() {
+        track.title.clone()
+    } else {
+        format!("{} — {}", track.title, artist_line(track, language))
+    }
+}
+
+pub(super) fn song_tooltip(track: &Track, language: Language) -> String {
+    let base = format!("{} — {}", artist_line(track, language), track.title);
+    if track.is_playable() {
+        base
+    } else {
+        format!("{base}\n{}", tr(language, "Unavailable on Yandex Music"))
+    }
 }
 
 pub(super) fn is_current_track(current: Option<&Track>, track: &Track) -> bool {
@@ -102,11 +115,20 @@ pub(super) fn track_yandex_id(track: &Track) -> Option<&str> {
     }
 }
 
-pub(super) fn wave_by_song_label(track: &Track) -> String {
-    let artist = track.artist_line();
+pub(super) fn wave_by_song_label(track: &Track, language: Language) -> String {
+    let artist = artist_line(track, language);
     if artist.is_empty() {
-        format!("Wave by the {}", track.title)
+        tr_fmt(language, "Wave by the {}", &[&track.title])
     } else {
-        format!("Wave by the {} - {}", track.title, artist)
+        tr_fmt(language, "Wave by the {} - {}", &[&track.title, &artist])
     }
+}
+
+pub(super) fn wave_by_artist_label(artist_name: &str, language: Language) -> String {
+    tr_named(
+        language,
+        "Wave by the {artist_name}",
+        "{artist_name}",
+        artist_name,
+    )
 }

@@ -36,11 +36,12 @@ impl Inner {
             position
         };
         let port = self.http_port.load(Ordering::Relaxed);
-        let (equalizer, remember_last_played) = {
+        let (equalizer, remember_last_played, mcp_enabled) = {
             let settings = lock(&self.settings);
             (
                 settings.equalizer.clone().clamped(),
                 settings.remember_last_played,
+                settings.mcp.enabled,
             )
         };
         PlayerSnapshot {
@@ -54,6 +55,7 @@ impl Inner {
             repeat: state.repeat,
             shuffle: state.shuffle,
             source: state.source.clone(),
+            queue_title: state.queue_title.clone(),
             error: state.error.clone(),
             audio_backend: state.audio_backend.clone(),
             yandex_configured: self.yandex.is_configured(),
@@ -62,6 +64,7 @@ impl Inner {
             http_port: (port > 0).then_some(port),
             equalizer,
             remember_last_played,
+            mcp_enabled,
         }
     }
 
